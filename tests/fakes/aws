@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Stand-in for `aws s3api get-object|put-object` against R2, for the tests only.
+
+Objects live as files under $FAKE_R2/<bucket>/<key>. Every put is logged in $FAKE_R2/puts.log.
+FAKE_R2_FAIL_AFTER=N makes the (N+1)th put of this process tree fail (a partial publish);
+the count is kept in $FAKE_R2/count. FAKE_R2_GET_DENIED=1 refuses every read (AccessDenied).
+"""
+import os
+import sys
+
+args = sys.argv[1:]
+root = os.environ["FAKE_R2"]
+
+
+def opt(name):
+    return args[args.index(name) + 1]
+
+
+if args[:2] == ["s3api", "get-object"]:
+    if os.environ.get("FAKE_R2_GET_DENIED") == "1":  # a token that may not read (REHEARSAL.md test 18)
+        print("An error occurred (AccessDenied) when calling the GetObject operation: Access Denied", file=sys.stderr)
+        sys.exit(254)
+    path = os.path.join(root, opt("--bucket"), opt("--key"))
+    if not os.path.isfile(path):
+        print("An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist.", file=sys.stderr)
+        sys.exit(254)
+    with open(path, "rb") as f, open(args[-1], "wb") as out:
+        out.write(f.read())
+    print("{}")
+elif args[:2] == ["s3api", "put-object"]:
+    limit = os.environ.get("FAKE_R2_FAIL_AFTER")
+    count_file = os.path.join(root, "count")
+    n = int(open(count_file).read()) if os.path.exists(count_file) else 0
+    if limit is not None and n >= int(limit):
+        print("An error occurred (InternalError): fake failure", file=sys.stderr)
+        sys.exit(255)
+    with open(count_file, "w") as f:
+        f.write(str(n + 1))
+    key = opt("--key")
+    path = os.path.join(root, opt("--bucket"), key)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(opt("--body"), "rb") as f, open(path, "wb") as out:
+        out.write(f.read())
+    with open(os.path.join(root, "puts.log"), "a") as log:
+        log.write(f"{key}\t{opt('--cache-control')}\t{opt('--content-type')}\n")
+    print("{}")
+else:
+    print(f"fake aws: unsupported {args}", file=sys.stderr)
+    sys.exit(2)

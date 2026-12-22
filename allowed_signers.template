@@ -1,0 +1,32 @@
+# allowed_signers of the releases repo: TEMPLATE, no real key.
+#
+# Copy this file to `allowed_signers` (same folder, the repo's top) and add the key lines.
+# Who reads it (always the copy on `main` as it is now, fetched by tools/main-signers.sh, not
+# the run's own commit: a re-run keeps its commit; daily.yml reads its checkout of main):
+#   - build.yml: tools/release-verify-tag.py accepts a release tag only when its SSH signature
+#     comes from a key listed here for the namespace "git" (git's own namespace for tags);
+#   - publish.yml and daily.yml: `ssh-keygen -Y verify -I release@pyrovision.app
+#     -n pyrovision-release` accepts release.json.sig only from a key listed here for that
+#     namespace;
+#   - the release page attaches it, for anyone who checks a download by hand.
+# With only comments, every tag and every signature is refused.
+#
+# Format: ssh-keygen(1), "ALLOWED SIGNERS": principal, options, key type, base64 key, comment.
+# One key per YubiKey signs both your tags and release.json; the two namespaces keep a signature
+# of one kind from passing as the other (plan section 4.4).
+#
+# To fill it in (you, by a reviewed pull request; never by an agent's push):
+#   1. Print the public half: the key's .pub file (~/.ssh/pv-release-y1.pub), or `ssh-add -L`
+#      with the YubiKey plugged in. The type is sk-ssh-ed25519@openssh.com.
+#   2. Add one line per YubiKey, the base64 key in place of AAAA...:
+#        release@pyrovision.app namespaces="git,pyrovision-release" sk-ssh-ed25519@openssh.com AAAA... Y1
+#        release@pyrovision.app namespaces="git,pyrovision-release" sk-ssh-ed25519@openssh.com AAAA... Y2
+#      A REHEARSAL repo uses the test keys and the staging namespace instead (design 2.1):
+#        release@pyrovision.app namespaces="git,pyrovision-release-staging" sk-ssh-ed25519@openssh.com AAAA... Y1-test
+#   3. Print each key's fingerprint (`ssh-keygen -l -f <the .pub file>`) and compare it with
+#      the one written on paper at the key sitting.
+#   4. To retire a key, delete its line. Every build and publish started or re-run after that
+#      merge refuses it at once (OPEN.md 48 (c)).
+# No `verify-required` option here: it is not an allowed_signers option, and ssh-keygen refuses
+# the whole line ("unknown key option", design finding 0.1). `ssh-keygen -Y verify` does not
+# check touch or PIN (finding 0.2); the app's own checker (pv-release-verify) does.

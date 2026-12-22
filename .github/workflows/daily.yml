@@ -1,0 +1,132 @@
+# daily.yml: once a day, re-check what is published (plan section 4.5). When it fails, GitHub
+# e-mails the owner. It writes nothing. GitHub switches scheduled runs off after 60 days with no
+# change to a public repo: a long gap between releases needs one click to turn it back on.
+# It is no control against the bot: the bot's "Actions: write" token can switch this workflow
+# off and delete its runs (review L6). A second check from outside GitHub would be one.
+name: daily
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  RELEASE_NAMESPACE: ${{ vars.RELEASE_NAMESPACE || 'pyrovision-release' }}
+  RELEASE_PRINCIPAL: release@pyrovision.app
+  SOURCE_REPO: ${{ vars.SOURCE_REPO || 'Pyrovisionstreamer/pyrovision' }}
+  PKG_BASE: ${{ vars.PKG_BASE || 'https://pkg.pyrovision.app' }}
+  # R2 is checked only where publish.yml uploads to it (R2_BUCKET set)
+  CHECK_R2: ${{ vars.R2_BUCKET != '' && '1' || '0' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read     # the OIDC subject template's setting
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: updates
+          path: pub
+          persist-credentials: false
+      - name: update files signed, valid, the same on R2; no unexpected next root
+        run: |
+          fail=0
+          bad() { echo "::error::$*"; fail=1; }
+          [[ $CHECK_R2 == 1 || $RELEASE_NAMESPACE == pyrovision-release-staging ]] \
+            || bad "repository variable R2_BUCKET is not set: R2 is not checked, and publish refuses to run"
+          extra=$(git -C pub ls-files | grep -Ev '^(v2/.*|README(\.md)?)$' || true)
+          [[ -z $extra ]] || bad "branch updates holds more than v2/ and README: $extra"
+          # on_r2 KEY FILE COPY: is updates/v2/KEY on R2 the same as FILE? unread=1: no usable answer
+          on_r2() {
+            local code
+            rm -f "$3"
+            code=$(curl -s -o "$3" -w '%{http_code}' --retry 3 --max-time 60 "$PKG_BASE/updates/v2/$1") || code=000
+            case $code in
+              200) cmp -s "$3" "$2" && return 0; echo "$1 on R2 is missing or differs from branch updates (it differs)" ;;
+              404) rm -f "$3"; echo "$1 on R2 is missing or differs from branch updates (it is missing)" ;;
+              *) rm -f "$3"; unread=1; echo "$1 on R2: no usable answer (HTTP $code)" ;;
+            esac
+            return 1
+          }
+          for ch in testers public; do
+            j=pub/v2/$ch.json
+            [[ -f $j ]] || { echo "$ch: nothing published yet"; continue; }
+            ssh-keygen -Y verify -f allowed_signers -I "$RELEASE_PRINCIPAL" -n "$RELEASE_NAMESPACE" \
+              -s "$j.sig" < "$j" >/dev/null || bad "$ch: the signature does not verify"
+            python3 tools/check-files.py "$j" || bad "$ch: release.json breaks the rules"
+            if [[ $CHECK_R2 == 1 ]]; then
+              same=1 unread=0
+              for f in "$ch.json" "$ch.json.sig"; do
+                on_r2 "$f" "pub/v2/$f" "r2-$f" || same=0
+              done
+              if [[ $unread == 1 ]]; then
+                bad "$ch: R2 could not be read, so it is not known whether it is behind: run this check again"
+                continue
+              fi
+              # behind (review 4, M1): R2 holds nothing, or an older release than branch updates.
+              # A publish stopped after its commit on updates; Hosts warn after 2 days.
+              if [[ $same == 0 ]]; then
+                if [[ ! -s r2-$ch.json ]] || python3 tools/check-files.py "$j" --published "r2-$ch.json" >/dev/null; then
+                  bad "$ch: R2 is behind branch updates (a publish stopped after its commit on updates; Hosts warn after 2 days). Start publish.yml with finish_r2 = $ch, run_id and sig_b64 empty, and approve it (README.md, \"Time limits\")"
+                else
+                  bad "$ch: R2's update file is not an older release than branch updates: do not publish; compare the two (README.md, \"Time limits\")"
+                fi
+              else
+                a=archive/$ch/$(jq -r '"\(.root_version)-\(.seq)"' "$j").json
+                for f in "$a" "$a.sig"; do
+                  on_r2 "$f" "pub/v2/$ch.json${f#"$a"}" r2-archive \
+                    || bad "$ch: R2's $f is not right (line above). Missing: finish_r2 = $ch puts it back. Differs: do not publish, compare the two"
+                done
+              fi
+            fi
+          done
+          K=$(find pub/v2/root -maxdepth 1 -name '*.json' -printf '%f\n' 2>/dev/null \
+                | sed -n 's/^\([1-9][0-9]*\)\.json$/\1/p' | sort -n | tail -n 1)
+          next=$(( ${K:-0} + 1 ))
+          urls=("https://raw.githubusercontent.com/$GITHUB_REPOSITORY/updates/v2/root/$next.json")
+          [[ $CHECK_R2 == 1 ]] && urls+=("$PKG_BASE/updates/v2/root/$next.json")
+          for u in "${urls[@]}"; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$u")
+            [[ $code == 404 ]] || bad "$u answers $code, not 404 (design 3.3: junk there freezes every Host)"
+          done
+          exit $fail
+      - name: the newest release page of each channel holds the signed files
+        run: |
+          fail=0
+          bad() { echo "::error::$*"; fail=1; }
+          for ch in testers public; do
+            j=pub/v2/$ch.json
+            [[ -f $j ]] || continue
+            v=$(jq -er .version "$j")
+            if [[ $ch == public ]]; then tag=v$v; else tag=drop-$v; fi
+            d=rel-$ch
+            mkdir -p "$d/files"
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$d" || { bad "$tag: no release page"; continue; }
+            cmp -s "$d/release.json" "$j" || bad "$tag: the page's release.json differs from branch updates"
+            ssh-keygen -Y verify -f allowed_signers -I "$RELEASE_PRINCIPAL" -n "$RELEASE_NAMESPACE" \
+              -s "$d/release.json.sig" < "$d/release.json" >/dev/null || bad "$tag: the page's signature does not verify"
+            while read -r name; do mv "$d/$name" "$d/files/" || bad "$tag: $name missing"; done \
+              < <(jq -r '.files[].name' "$j")
+            python3 tools/check-files.py "$d/release.json" --files "$d/files" || bad "$tag: files differ"
+            imm=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.immutable')
+            [[ $imm == true ]] || bad "$tag: the release is not immutable ($imm)"
+          done
+          exit $fail
+      - name: the OIDC subject template is GitHub's default (Azure trusts that subject only)
+        run: |
+          d=$(gh api "repos/$GITHUB_REPOSITORY/actions/oidc/customization/sub" --jq .use_default)
+          [[ $d == true ]] || { echo "::error::the OIDC subject template was changed (use_default $d)"; exit 1; }
+      - name: the source repo publishes no release of its own
+        run: |
+          n=$(gh api "repos/$SOURCE_REPO/releases?per_page=1" --jq 'length')
+          [[ $n == 0 ]] || { echo "::error::$SOURCE_REPO lists a release"; exit 1; }

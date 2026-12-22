@@ -1,0 +1,26 @@
+#!/bin/bash
+# Stand-in for the Android SDK's apksigner, for the tests only (build.yml's job sign-apk).
+# "sign --ks KS --ks-pass env:VAR [--v4-signing-enabled false] --in IN --out OUT": OUT = IN plus
+# one line naming the keystore's SHA-256; refuses an empty password. "verify --print-certs F":
+# prints that SHA-256 as the certificate digest, the way apksigner prints one.
+set -euo pipefail
+cmd=$1; shift
+case $cmd in
+  sign)
+    while (( $# )); do
+      case $1 in
+        --ks) ks=$2; shift 2 ;;
+        --ks-pass) pass_var=${2#env:}; shift 2 ;;
+        --in) in=$2; shift 2 ;;
+        --out) out=$2; shift 2 ;;
+        --v4-signing-enabled) shift 2 ;;
+        *) echo "fake apksigner: unknown option $1" >&2; exit 2 ;;
+      esac
+    done
+    [[ -n ${!pass_var:-} ]] || { echo "fake apksigner: empty keystore password" >&2; exit 1; }
+    { cat "$in"; echo "FAKE-APK-SIGNATURE $(sha256sum < "$ks" | cut -c1-64)"; } > "$out" ;;
+  verify)
+    f=${!#}
+    echo "Signer #1 certificate SHA-256 digest: $(tail -n 1 "$f" | cut -d' ' -f2)" ;;
+  *) echo "fake apksigner: $cmd" >&2; exit 2 ;;
+esac

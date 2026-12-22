@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Stand-in for the curl form daily.yml uses, for the tests only:
+    curl -s -o FILE -w '%{http_code}' [--retry N --max-time N] URL  (prints 200 or 404)
+A URL under $FAKE_PKG_BASE/ reads $FAKE_R2/$R2_BUCKET/<rest> (what R2's public address shows);
+every other URL is missing (404).
+$FAKE_CURL_DOWN: a URL that holds this text gets no answer.
+"""
+import os
+import shutil
+import sys
+
+args = sys.argv[1:]
+url = args[-1]
+out = args[args.index("-o") + 1] if "-o" in args else None
+base = os.environ.get("FAKE_PKG_BASE", "").rstrip("/") + "/"
+path = None
+if base != "/" and url.startswith(base):
+    path = os.path.join(os.environ["FAKE_R2"], os.environ.get("R2_BUCKET", "bucket"), url[len(base):])
+if os.environ.get("FAKE_CURL_DOWN", "\0") in url:
+    sys.stdout.write("000")
+    sys.exit(28)
+found = path is not None and os.path.isfile(path)
+if found and out:
+    shutil.copyfile(path, out)
+sys.stdout.write("200" if found else "404")

@@ -1,0 +1,624 @@
+# build.yml: from a release tag of the source repo to release.json (plan section 4.3 steps 3-5).
+#
+# Started by hand, or by the bot's "Actions: read and write" token, with a tag name. Nothing is
+# built until the tag's signature checks out against allowed_signers on this repo's main as it
+# is now (tools/main-signers.sh; not the run's own commit, which a re-run keeps: review 6 M2),
+# the tag's version is above every published channel on branch `updates`, and the tag was
+# signed at most 7 days ago (make-release-json.py check-fresh; the owner's decision A of
+# 2026-12-11). No job of `sign` or `sign-apk` starts before that check passed.
+# Output: the artifacts "files" (every release file) and "release" (release.json). The owner
+# downloads release.json, signs it with local/release-sign.sh, and starts publish.yml.
+#
+# What your tag signature alone allows (review H1): the update channel and the release page
+# need all three of your steps (tag, release.json signature, tap). But this build signs the
+# Windows files with the Azure identity as soon as the tag check passes, and keeps them as run
+# artifacts, which any signed-in GitHub user can download from a public repo. So a code-signed
+# installer of whatever the tag holds exists after your tag signature alone: environment `sign`
+# has no required reviewer (the owner's decision of 2026-12-11, OPEN.md 31), so the touch on the
+# tag is the only human step before the Azure signing. What keeps it to new tags you signed:
+# the environment's main-only rule, the tag check above, and the gate in sign-windows' if:
+# the tag check passed IN THIS ATTEMPT of the run (OPEN.md 46; a re-run of one job keeps the
+# old attempt's verdict, so it signs nothing: review 7 M1). The Android files are signed in environment `sign-apk` (job sign-apk), which
+# waits for your tap (the owner's decision C of 2026-12-11, OPEN.md 47). Signed artifacts are
+# kept 1 day (win-signed, apk-signed) and 3 days (files: publish needs it); the unsigned inputs
+# of the signing jobs 7 days (nothing in them is code-signed). README.md, "Time limits".
+#
+# Rules this file keeps (README.md): permissions {} at the top and the least each job needs;
+# typed inputs reach scripts only through env; third-party actions pinned by full commit id;
+# a job that can write or hold a secret or an identity names an environment.
+name: build
+run-name: build ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag in the source repo: vX.Y.Z or drop-X.Y.Z-eNN"
+        required: true
+        type: string
+      seq_after:
+        description: "Leave empty. Only when release-sign.sh refused a seq: the number it names (that seq and every one below it is skipped)"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: build-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  # ================================ REHEARSAL SWITCH ================================
+  # Repository variable PV_STUB_PAYLOAD = "1" (a rehearsal repo only): the build makes a STUB
+  #      PAYLOAD (job stub-payload): a source bundle of the tagged commit plus small stand-in
+  #      files for the installer, the Arch package and the APK, so tag -> build -> release.json
+  #      -> signature -> approval -> publish can be tried on throwaway repos. release.json's
+  #      notes then start with the stub mark, in the bytes you sign.
+  # Unset (the default): the real build jobs. They are TODO blocks below, so it stops in
+  #      verify-tag. A stub with the production namespace stops there too (review H2), and
+  #      make-release-json, check-files, release-sign.sh and publish.yml each refuse it again.
+  PV_STUB_PAYLOAD: ${{ vars.PV_STUB_PAYLOAD == '1' && '1' || '0' }}
+  # ==================================================================================
+  RELEASE_NAMESPACE: ${{ vars.RELEASE_NAMESPACE || 'pyrovision-release' }}
+  SOURCE_REPO: ${{ vars.SOURCE_REPO || 'Pyrovisionstreamer/pyrovision' }}
+  PKG_BASE: ${{ vars.PKG_BASE || 'https://pkg.pyrovision.app' }}
+
+jobs:
+  verify-tag:
+    name: tag signature
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.src.outputs.commit }}
+      tree: ${{ steps.src.outputs.tree }}
+      version: ${{ steps.tag.outputs.version }}
+      versionCode: ${{ steps.tag.outputs.versionCode }}
+      arch_version: ${{ steps.tag.outputs.arch_version }}
+      stub: ${{ steps.tag.outputs.stub }}
+      # the attempt this verdict belongs to: every job after this one runs only when it equals
+      # its own github.run_attempt. GitHub keeps a job's outputs from the earlier attempt when
+      # only other jobs re-run ("Re-run failed jobs", "gh run rerun --job"), and those re-run
+      # jobs see the new attempt number: the old verdict then gates nothing (review 7 M1)
+      attempt: ${{ steps.tag.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: updates    # what is published NOW (a re-run reads the branch anew, not the old run's)
+          path: pub
+          persist-credentials: false
+      - id: tag
+        name: the tag name follows the design's version rules
+        env:
+          TAG: ${{ inputs.tag }}
+          SEQ_AFTER: ${{ inputs.seq_after }}
+        run: |
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::start build.yml on main, not $GITHUB_REF"; exit 1; }
+          # the seq rule (README.md): empty, or a number; the release.json step bounds it
+          [[ $SEQ_AFTER =~ ^([0-9]{1,7})?$ ]] || { echo "::error::seq_after is not empty or a number"; exit 1; }
+          if ! python3 tools/make-release-json.py check-tag "$TAG" > tag.env; then cat tag.env; exit 1; fi
+          cat tag.env >> "$GITHUB_OUTPUT"
+          echo "stub=$PV_STUB_PAYLOAD" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          if [[ $PV_STUB_PAYLOAD == 1 && $RELEASE_NAMESPACE == pyrovision-release ]]; then
+            echo "::error::a STUB PAYLOAD build with the production namespace: set RELEASE_NAMESPACE to pyrovision-release-staging (rehearsal) or unset PV_STUB_PAYLOAD"
+            exit 1
+          fi
+          if [[ $PV_STUB_PAYLOAD != 1 ]]; then
+            echo "::error::PV_STUB_PAYLOAD is off but the real build jobs are still TODO blocks"
+            exit 1
+          fi
+      - id: src
+        name: your signature on the tag, and the tag on the source repo's main
+        env:
+          TAG: ${{ inputs.tag }}
+          KIND: ${{ steps.tag.outputs.verify_kind }}
+        run: |
+          git init -q src
+          git -C src fetch -q --no-tags "https://github.com/$SOURCE_REPO" \
+            "refs/heads/main:refs/remotes/o/main" "refs/tags/$TAG:refs/tags/$TAG"
+          # the keys as they are now on main, not at this run's commit: a re-run keeps its
+          # commit, and a key you removed must stop at once (review 6 M2)
+          tools/main-signers.sh "$RUNNER_TEMP/allowed_signers"
+          # this repo's reviewed copy of the checker, never one from the tag
+          python3 tools/release-verify-tag.py "$TAG" --repo src --allowed-signers "$RUNNER_TEMP/allowed_signers" --kind "$KIND"
+          C=$(git -C src rev-parse "refs/tags/$TAG^{commit}")
+          # VERSION (and engine/UPSTREAM) as regular files: a symlink reads one way here and
+          # another way in a checkout (review 4, L5)
+          python3 tools/make-release-json.py check-regular "$TAG" --repo src --commit "$C"
+          git -C src merge-base --is-ancestor "$C" refs/remotes/o/main \
+            || { echo "::error::$TAG is not on the source repo's main"; exit 1; }
+          mkdir messages
+          git -C src cat-file tag "refs/tags/$TAG" > messages/tag-object.txt
+          git -C src cat-file commit "$C" > messages/commit-object.txt
+          { echo "commit=$C"; echo "tree=$(git -C src rev-parse "$C^{tree}")"; } >> "$GITHUB_OUTPUT"
+      - name: the tag is above what is published, and was signed in the last 7 days
+        env:
+          TAG: ${{ inputs.tag }}
+          SEQ_AFTER: ${{ inputs.seq_after }}
+        run: |
+          # before any job that can sign (review 6 M1, your decision of 2026-12-11): an old signed
+          # tag, or one of a version that is published, is never built and code-signed again.
+          # "Re-run all jobs" of a build whose release is not published yet passes while the tag
+          # is young; a re-run of other jobs alone skips them (the `attempt` output above).
+          python3 tools/make-release-json.py check-fresh "$TAG" --tag-object messages/tag-object.txt \
+            --published pub ${SEQ_AFTER:+--seq-after "$SEQ_AFTER"}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: messages
+          path: messages/
+          if-no-files-found: error
+          # read minutes later by the job "Windows files signed through Azure" (`sign` has no
+          # reviewer since 2026-12-11, so nothing waits); 7 days kept from when it could wait
+          # for a tap: nothing here is code-signed (OPEN.md 37)
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------------------------
+  # STUB PAYLOAD (rehearsal only; PV_STUB_PAYLOAD above). Stands in for the real build jobs.
+  # ---------------------------------------------------------------------------------------------
+  stub-payload:
+    name: STUB payload (rehearsal only)
+    needs: verify-tag
+    if: >-
+      ${{ needs.verify-tag.outputs.stub == '1'
+      && needs.verify-tag.outputs.attempt == github.run_attempt }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      apk: ${{ steps.apk.outputs.apk }}
+    env:
+      COMMIT: ${{ needs.verify-tag.outputs.commit }}
+      VERSION: ${{ needs.verify-tag.outputs.version }}
+      CODE: ${{ needs.verify-tag.outputs.versionCode }}
+      ARCH_VERSION: ${{ needs.verify-tag.outputs.arch_version }}
+    steps:
+      - name: source bundle of the tagged commit, and stand-in files
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/$SOURCE_REPO" "$COMMIT"
+          mkdir -p out/win out/other out/apk
+          git -C src archive --format=tar.gz --prefix="pyrovision-source-$VERSION/" \
+            -o "$PWD/out/other/pyrovision-source-$VERSION.tar.gz" "$COMMIT"
+          name="pyrovision-$ARCH_VERSION-1-x86_64.pkg.tar.zst"
+          printf 'PYROVISION STUB PAYLOAD %s from %s\n' "$name" "$COMMIT" > "out/other/$name"
+      - id: apk
+        name: a minimal real APK (no code), so the APK signing test has one
+        run: |
+          apk="out/apk/pyrovision-tv-$VERSION.apk"
+          cat > AndroidManifest.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.pyrovision.stub"
+                    android:versionCode="$CODE" android:versionName="$VERSION">
+            <uses-sdk android:minSdkVersion="24"/>
+            <application android:hasCode="false" android:label="PYROVISION STUB PAYLOAD"/>
+          </manifest>
+          EOF
+          BT=$(ls -d "${ANDROID_HOME:-/nonexistent}"/build-tools/*/ 2>/dev/null | sort -V | tail -n 1)
+          PL=$(ls -d "${ANDROID_HOME:-/nonexistent}"/platforms/android-*/ 2>/dev/null | sort -V | tail -n 1)
+          if [[ -n $BT && -n $PL ]] && "${BT}aapt2" link -o raw.apk -I "${PL}android.jar" --manifest AndroidManifest.xml \
+             && "${BT}zipalign" -f 4 raw.apk "$apk"; then
+            echo "built a real APK: $apk"
+          else
+            echo "::warning::no Android SDK on this runner: a text stand-in instead; the APK signing test (25) needs a real one"
+            printf 'PYROVISION STUB PAYLOAD %s (not an APK)\n' "$VERSION" > "$apk"
+          fi
+          echo "apk=1" >> "$GITHUB_OUTPUT"
+      - name: a minimal real MSI (installs one text file), so the Azure signing test has one
+        run: |
+          # MSI ProductVersion X.Y.(Z*100+NN) (design section 6)
+          PV="$((CODE / 1000000)).$((CODE / 10000 % 100)).$((CODE % 10000))"
+          printf 'PYROVISION STUB PAYLOAD %s\n' "$VERSION" > STUB.txt
+          cat > stub.wxs <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+            <Product Id="*" Name="Pyrovision STUB" Language="1033" Version="$PV"
+                     Manufacturer="Pyrovision STUB" UpgradeCode="6b0f5f8e-3c55-4e57-9d55-2b8f2a6f4c11">
+              <Package InstallerVersion="200" Compressed="yes" InstallScope="perUser"
+                       Comments="PYROVISION STUB PAYLOAD"/>
+              <Media Id="1" Cabinet="stub.cab" EmbedCab="yes"/>
+              <Directory Id="TARGETDIR" Name="SourceDir">
+                <Directory Id="LocalAppDataFolder">
+                  <Directory Id="INSTALLDIR" Name="PyrovisionStub">
+                    <Component Id="StubFile" Guid="0d6f2a64-6f0b-4c3e-a3a1-4f7a0c5e9b21">
+                      <File Id="StubTxt" Name="STUB.txt" Source="STUB.txt" KeyPath="yes"/>
+                    </Component>
+                  </Directory>
+                </Directory>
+              </Directory>
+              <Feature Id="Main" Level="1"><ComponentRef Id="StubFile"/></Feature>
+            </Product>
+          </Wix>
+          EOF
+          msi="out/win/Pyrovision-Host-$VERSION-x64.msi"
+          if sudo apt-get update -q >/dev/null && sudo apt-get install -y -q --no-install-recommends wixl >/dev/null \
+             && wixl -o "$msi" stub.wxs; then
+            echo "built a real MSI: $msi"
+          else
+            echo "::warning::wixl could not build the stub MSI: a text stand-in instead; the Azure MSI test (12) needs a real one"
+            printf 'PYROVISION STUB PAYLOAD %s (not an MSI)\n' "$VERSION" > "$msi"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-unsigned
+          path: out/win/
+          if-no-files-found: error
+          # read minutes later by the job "Windows files signed through Azure" (`sign` has no
+          # reviewer since 2026-12-11, so nothing waits); 7 days kept from when it could wait
+          # for a tap: nothing here is code-signed (OPEN.md 37)
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-unsigned
+          path: out/apk/
+          if-no-files-found: error
+          # read by the job "Android files signed", which waits for your tap on `sign-apk`:
+          # 7 days to approve it; nothing here is signed
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: other-files
+          path: out/other/
+          if-no-files-found: error
+          # read minutes later by the job "Windows files signed through Azure" (`sign` has no
+          # reviewer since 2026-12-11, so nothing waits); 7 days kept from when it could wait
+          # for a tap: nothing here is code-signed (OPEN.md 37)
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------------------------
+  # TODO (after the rehearsal): the real build jobs. Port, do not copy blindly, today's steps
+  # from the product repo's .gitea/workflows/release.yml. Each job fetches SOURCE_REPO at
+  # needs.verify-tag.outputs.commit, holds no secret and no identity (permissions: {}), runs the
+  # source repo's own build scripts, and uploads its files as an artifact:
+  #   versions  today's job `versions`: scripts/release.py check --tag, the public source archive
+  #             (scripts/public-export.py archive and check-archive), the Host licence file
+  #             (scripts/release.py host-licence) -> pyrovision-source-<v>.tar.gz,
+  #             Pyrovision-Host-LICENSE.txt
+  #   engine    today's job `engine` (Arch container): makepkg with the unit tests, size budget,
+  #             licence files and auto-installer checks, the engine's Corresponding Source
+  #             bundle -> pyrovision-<v>-<rel>-x86_64.pkg.tar.zst
+  #   host      today's job `host`: deb, rpm (AppImage is not a release.json kind yet: OPEN.md)
+  #   tv        today's job `tv`: release APK and the Play App Bundle, unsigned, 16 KB page check,
+  #             the PyroWave Corresponding Source and the TV source scrub
+  #             -> artifact apk-unsigned (the APK and the AAB) for sign-apk below
+  #   windows   the MSI build on windows-2025 (today in host-app.yml and release.yml's Windows
+  #             steps) -> artifact win-unsigned for sign-windows below
+  #   (no `tools` job: publish.yml runs no program this build made, review M1; the app's own
+  #   verifier runs on your PC in release-sign.sh, PV_RELEASE_VERIFY, built from a reviewed tree)
+  # Then replace stub-payload in the `needs` and `if` of sign-windows, sign-apk and manifest
+  # (sign-apk's `apk` output: from the tv job). Keep `needs.verify-tag.result == 'success'` and
+  # `needs.verify-tag.outputs.attempt == github.run_attempt` in the if: of every build job, every
+  # signing job and manifest (the gate of review 6 M1, in the same attempt: review 7 M1).
+  # ---------------------------------------------------------------------------------------------
+
+  oidc-claims:
+    # Rehearsal test 8: prints the claims Azure must match (sub, iss, aud), never the token.
+    # Runs only while the repository variable PV_SHOW_OIDC_CLAIMS is "1". It needs no other
+    # job, so that rehearsal test 10 sees the environment itself refuse a run off main. `sign`
+    # has no reviewer, so nothing but the variable and the main rule gates it (OPEN.md 46).
+    # It also checks the subject's shape itself (review M3): the bot's token can change the
+    # repository's subject template, so a subject is fit to copy into Azure only when it names
+    # this environment ("...:environment:sign"), which only a job that passed environment
+    # `sign`'s rules can carry (GitHub writes a ":" inside a value as %3A).
+    name: OIDC claims of environment sign (rehearsal test 8)
+    if: vars.PV_SHOW_OIDC_CLAIMS == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: sign
+    permissions:
+      id-token: write
+      actions: read     # the subject template's setting (use_default)
+    steps:
+      - name: which Android key secrets this job can read (set or not set, never a value)
+        env:
+          APK_APP_KEYSTORE: ${{ secrets.APK_APP_KEYSTORE }}
+          APK_APP_PASSWORD: ${{ secrets.APK_APP_PASSWORD }}
+          APK_UPLOAD_KEYSTORE: ${{ secrets.APK_UPLOAD_KEYSTORE }}
+          APK_UPLOAD_PASSWORD: ${{ secrets.APK_UPLOAD_PASSWORD }}
+        run: |
+          # rehearsal test 25: the keystores are secrets of environment sign-apk only
+          for v in APK_APP_KEYSTORE APK_APP_PASSWORD APK_UPLOAD_KEYSTORE APK_UPLOAD_PASSWORD; do
+            if [[ -n ${!v} ]]; then echo "$v: set"; else echo "$v: not set"; fi
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: claims of this job's identity token
+        run: |
+          T=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | jq -er .value)
+          echo "::add-mask::$T"
+          p=$(cut -d. -f2 <<<"$T" | tr '_-' '/+')
+          while (( ${#p} % 4 )); do p+="="; done
+          base64 -d <<<"$p" | jq '{sub, iss, aud, environment, repository_id, repository_owner_id}' \
+            | tee claims.json
+          { echo '### OIDC claims of environment `sign`'; echo '```json'; cat claims.json; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+      - name: is this subject fit to copy into Azure?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sub=$(jq -er .sub claims.json)
+          tmpl=$(gh api "repos/$GITHUB_REPOSITORY/actions/oidc/customization/sub" --jq .use_default 2>&1) \
+            || tmpl="could not read ($tmpl)"
+          if [[ $sub =~ ^repo:[^:]+:environment:sign$ && $tmpl == true ]]; then
+            verdict="FIT TO COPY: the subject names environment sign, and the template is GitHub's default"
+          else
+            verdict="DO NOT COPY: subject $sub, default template: $tmpl"
+          fi
+          echo "$verdict"
+          echo "**$verdict**" >> "$GITHUB_STEP_SUMMARY"
+          [[ $verdict == FIT* ]]
+
+  sign-windows:
+    # Signs the Windows files through Azure Artifact Signing with this job's identity (no
+    # password anywhere). Skipped, and the build goes on with unsigned files in a stub round,
+    # while any of its five repository variables is unset. Runs no code from the source repo.
+    # `sign` has no required reviewer (2026-12-11): it signs any build of a tag you signed, with
+    # no human step (review H1). The gate is this if:'s tag-check success (the tag is yours,
+    # new and young: decision A of 2026-12-11; `needs:` alone gates nothing under !cancelled(),
+    # and GitHub's needs context holds direct needs only), passed in this attempt of the run
+    # (a re-run of this job alone, or of failed jobs only, keeps the old verdict and skips
+    # this job: use "Re-run all jobs"; review 7 M1), and the main ref: keep all three
+    # when the real build jobs replace stub-payload (OPEN.md 46).
+    name: Windows files signed through Azure
+    needs: [verify-tag, stub-payload]
+    if: >-
+      ${{ !cancelled() && needs.verify-tag.result == 'success'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.stub-payload.result == 'success'
+      && github.ref == 'refs/heads/main'
+      && vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != ''
+      && vars.AZURE_SIGNING_ENDPOINT != '' && vars.AZURE_SIGNING_ACCOUNT != ''
+      && vars.AZURE_SIGNING_PROFILE != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: sign
+    permissions:
+      id-token: write
+    env:
+      JSIGN_VERSION: "7.6"
+      # SHA-256 of jsign-7.6.jar from Maven Central (its SHA-1 matched Maven's .sha1, 2026-12-11)
+      JSIGN_SHA256: 6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-unsigned
+          path: win
+      - name: jsign, pinned by hash
+        run: |
+          curl -fsSL --retry 5 --retry-max-time 300 -o jsign.jar "https://repo1.maven.org/maven2/net/jsign/jsign/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
+          echo "$JSIGN_SHA256  jsign.jar" | sha256sum -c -
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: sign every .msi, .exe and .dll in one call
+        env:
+          ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          AZ_TOKEN=$(az account get-access-token --resource https://codesigning.azure.net --query accessToken -o tsv)
+          echo "::add-mask::$AZ_TOKEN"
+          export AZ_TOKEN   # jsign reads it from the environment, never from the command line
+          mapfile -d '' files < <(find win -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dll' \) -print0)
+          (( ${#files[@]} > 0 )) || { echo "::error::no Windows file to sign"; exit 1; }
+          java -jar jsign.jar --storetype TRUSTEDSIGNING --keystore "$ENDPOINT" \
+            --storepass env:AZ_TOKEN --alias "$ACCOUNT/$PROFILE" \
+            --tsaurl http://timestamp.acs.microsoft.com/ --tsmode RFC3161 "${files[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-signed
+          path: win/
+          if-no-files-found: error
+          # code-signed files of a release you have not approved yet: kept as short as GitHub
+          # allows (1 day). The job "release.json" below reads them minutes later, in this run.
+          retention-days: 1
+
+  sign-apk:
+    # Signs every .apk with the app key and every .aab with the Play upload key (your decision of
+    # 2026-12-11, OPEN.md 47: "own environment"). Environment `sign-apk`: you are its required
+    # reviewer, deployment branch `main` only, and it alone holds the two keystores as secrets
+    # (never `sign`, never `publish`). So no APK signed with the app key exists without your
+    # tap. Starts only after the tag check passed in this attempt of the run (the gate: signed
+    # tag, above what is published, signed in the last 7 days; review 7 M1), only when the release carries an APK, and only
+    # while the repository variable PV_SIGN_APK is "1" (unset: skipped, which the job
+    # "release.json" accepts in a stub round only). Runs no code from the source repo:
+    # apksigner and jarsigner are the runner's.
+    name: Android files signed (waits for your approval)
+    needs: [verify-tag, stub-payload]
+    if: >-
+      ${{ !cancelled() && needs.verify-tag.result == 'success'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.stub-payload.result == 'success' && needs.stub-payload.outputs.apk == '1'
+      && github.ref == 'refs/heads/main' && vars.PV_SIGN_APK == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: sign-apk
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apk-unsigned
+          path: apk
+      - name: sign every .apk with the app key and every .aab with the upload key
+        env:
+          APK_APP_KEYSTORE: ${{ secrets.APK_APP_KEYSTORE }}
+          APK_APP_PASSWORD: ${{ secrets.APK_APP_PASSWORD }}
+          APK_UPLOAD_KEYSTORE: ${{ secrets.APK_UPLOAD_KEYSTORE }}
+          APK_UPLOAD_PASSWORD: ${{ secrets.APK_UPLOAD_PASSWORD }}
+          UPLOAD_ALIAS: ${{ vars.APK_UPLOAD_ALIAS || 'upload' }}
+        run: |
+          BT=$(ls -d "${ANDROID_HOME:-/nonexistent}"/build-tools/*/ 2>/dev/null | sort -V | tail -n 1)
+          [[ -n $BT ]] || { echo "::error::no Android build-tools on this runner"; exit 1; }
+          ks="$RUNNER_TEMP/keys"
+          mkdir -m 700 "$ks"
+          trap 'rm -rf "$ks"' EXIT
+          mapfile -d '' apks < <(find apk -type f -name '*.apk' -print0)
+          mapfile -d '' aabs < <(find apk -type f -name '*.aab' -print0)
+          (( ${#apks[@]} + ${#aabs[@]} > 0 )) || { echo "::error::no Android file to sign"; exit 1; }
+          if (( ${#apks[@]} > 0 )); then
+            [[ -n $APK_APP_KEYSTORE && -n $APK_APP_PASSWORD ]] \
+              || { echo "::error::the app key's secrets are not set in environment sign-apk"; exit 1; }
+            base64 -d <<<"$APK_APP_KEYSTORE" > "$ks/app.p12"
+            for f in "${apks[@]}"; do
+              # v4 off: it writes a second file (.idsig) that no release.json kind holds
+              "${BT}apksigner" sign --ks "$ks/app.p12" --ks-pass env:APK_APP_PASSWORD \
+                --v4-signing-enabled false --in "$f" --out "$f.signed"
+              mv "$f.signed" "$f"
+              cert=$("${BT}apksigner" verify --print-certs "$f" | sed -n 's/.*certificate SHA-256 digest: //p' | head -n 1)
+              echo "signed ${f##*/} with the app key (certificate SHA-256 $cert)" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
+          fi
+          if (( ${#aabs[@]} > 0 )); then
+            [[ -n $APK_UPLOAD_KEYSTORE && -n $APK_UPLOAD_PASSWORD ]] \
+              || { echo "::error::the upload key's secrets are not set in environment sign-apk"; exit 1; }
+            base64 -d <<<"$APK_UPLOAD_KEYSTORE" > "$ks/upload.p12"
+            for f in "${aabs[@]}"; do
+              jarsigner -keystore "$ks/upload.p12" -storepass:env APK_UPLOAD_PASSWORD "$f" "$UPLOAD_ALIAS"
+              echo "signed ${f##*/} with the upload key" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-signed
+          path: apk/
+          if-no-files-found: error
+          # signed with the app key, for a release you have not approved yet: 1 day; the job
+          # "release.json" reads it minutes later, in this run
+          retention-days: 1
+
+  sign-apk-probe:
+    # Rehearsal tests 10, 10c and 25: shows environment `sign-apk` itself refusing a run off
+    # main (the job sign-apk cannot show it: the tag check stops first) and, once you approve
+    # it on main, that it holds the two keystores (set or not set, never a value). Runs only
+    # while the repository variable PV_PROBE_SIGN_APK_ENV is "1"; does nothing else.
+    name: environment sign-apk probe (rehearsal tests 10 and 25)
+    if: vars.PV_PROBE_SIGN_APK_ENV == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: sign-apk
+    permissions: {}
+    steps:
+      - name: which Android key secrets this job can read (set or not set, never a value)
+        env:
+          APK_APP_KEYSTORE: ${{ secrets.APK_APP_KEYSTORE }}
+          APK_APP_PASSWORD: ${{ secrets.APK_APP_PASSWORD }}
+          APK_UPLOAD_KEYSTORE: ${{ secrets.APK_UPLOAD_KEYSTORE }}
+          APK_UPLOAD_PASSWORD: ${{ secrets.APK_UPLOAD_PASSWORD }}
+        run: |
+          # rehearsal test 25: the keystores are secrets of environment sign-apk only
+          for v in APK_APP_KEYSTORE APK_APP_PASSWORD APK_UPLOAD_KEYSTORE APK_UPLOAD_PASSWORD; do
+            if [[ -n ${!v} ]]; then echo "$v: set"; else echo "$v: not set"; fi
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+
+  manifest:
+    name: release.json
+    needs: [verify-tag, stub-payload, sign-windows, sign-apk]
+    # a skipped signing job (Azure unset, PV_SIGN_APK unset) must not skip this job; a failed
+    # one must stop it
+    if: >-
+      ${{ !cancelled() && needs.verify-tag.result == 'success'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.stub-payload.result == 'success'
+      && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
+      && (needs.sign-apk.result == 'success' || needs.sign-apk.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      SIGNED: ${{ needs.sign-windows.result == 'success' && '1' || '0' }}
+      APK: ${{ needs.stub-payload.outputs.apk == '1' && '1' || '0' }}
+      SIGNED_APK: ${{ needs.sign-apk.result == 'success' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: updates    # the published update files: last seq, root version, revoked list
+          path: pub
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: messages
+          path: in/messages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: other-files
+          path: files
+      - if: needs.sign-windows.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-signed
+          path: win
+      - if: needs.sign-windows.result == 'skipped'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-unsigned
+          path: win
+      - if: needs.sign-apk.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apk-signed
+          path: apk
+      - if: needs.sign-apk.result == 'skipped' && needs.stub-payload.outputs.apk == '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apk-unsigned
+          path: apk
+      - name: write release.json
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
+          TREE: ${{ needs.verify-tag.outputs.tree }}
+          SEQ_AFTER: ${{ inputs.seq_after }}
+        run: |
+          # the Windows and Android files join the others; a name in two stops the build (review L11)
+          shopt -s nullglob
+          for f in win/* apk/*; do
+            [[ ! -e files/${f##*/} ]] || { echo "::error::${f##*/} comes from two jobs"; exit 1; }
+            mv "$f" files/
+          done
+          warn=() stub=()
+          if [[ $PV_STUB_PAYLOAD == 1 ]]; then
+            stub=(--stub)   # the stub mark in the notes; the summary shows it
+          fi
+          if [[ $SIGNED != 1 ]]; then
+            [[ $PV_STUB_PAYLOAD == 1 ]] || { echo "::error::unsigned Windows files outside a stub round"; exit 1; }
+            warn+=(--warn "the Windows files are NOT signed (Azure variables unset)")
+          fi
+          if [[ $APK == 1 && $SIGNED_APK != 1 ]]; then
+            [[ $PV_STUB_PAYLOAD == 1 ]] || { echo "::error::an unsigned APK outside a stub round"; exit 1; }
+            warn+=(--warn "the Android files are NOT signed (PV_SIGN_APK unset)")
+          fi
+          mkdir release
+          python3 tools/make-release-json.py build --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --commit "$COMMIT" --tree "$TREE" \
+            --tag-object in/messages/tag-object.txt --commit-object in/messages/commit-object.txt \
+            --files files --published pub --pkg-base "$PKG_BASE" --out release/release.json \
+            --namespace "$RELEASE_NAMESPACE" "${stub[@]}" ${SEQ_AFTER:+--seq-after "$SEQ_AFTER"}
+          python3 tools/check-files.py release/release.json --files files \
+            --namespace "$RELEASE_NAMESPACE" --repo "$GITHUB_REPOSITORY" --pkg-base "$PKG_BASE"
+          python3 tools/summary.py release/release.json "${warn[@]}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files
+          path: files/
+          if-no-files-found: error
+          # holds the signed installer; publish needs it until your tap on `publish`, and refuses
+          # a release.json older than 72 hours anyway (tools/releasejson.py MAX_AGE_SECONDS:
+          # change both together). Nothing longer: these are code-signed.
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/release.json
+          if-no-files-found: error
+          # the same 72 hours: sign it and approve the publish within them
+          retention-days: 3

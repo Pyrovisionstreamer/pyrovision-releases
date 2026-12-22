@@ -1,0 +1,100 @@
+{
+  "schema": 2,
+  "type": "pyrovision-release",
+  "channel": "public",
+  "kind": "public",
+  "version": "0.2.5",
+  "versionCode": 20599,
+  "seq": 9,
+  "root_version": 1,
+  "date": "2027-01-15T16:03:55Z",
+  "source": {
+    "gitea_commit": "54563f95fefa691baa82a522156322c21f7d6df3",
+    "export_tree": "fc01489d8afd08431c7245b4216ea9d01856c3b9",
+    "export_sha256": "db7554ebc29aaffb591b3c7c4263b622001b64fc6f0c12b6facd5fdc5f482d87"
+  },
+  "notes": "Pyrovision 0.2.5.",
+  "page_url": "https://github.com/Pyrovisionstreamer/pyrovision/releases/tag/v0.2.5",
+  "targets": {
+    "github_repo": "pyrovision",
+    "play_track": "internal",
+    "store": true,
+    "linux_repo": "stable",
+    "export": true,
+    "site": true
+  },
+  "revoked": [],
+  "files": [
+    {
+      "name": "Pyrovision-Host-0.2.5-x64.msi",
+      "size": 41234567,
+      "sha256": "e5c930e0ee48281d77af5b3798765e31fd8154a0aa8744f2ac181735c7888675",
+      "kind": "msi",
+      "platform": "windows-x64",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5/Pyrovision-Host-0.2.5-x64.msi",
+        "https://github.com/Pyrovisionstreamer/pyrovision/releases/download/v0.2.5/Pyrovision-Host-0.2.5-x64.msi"
+      ]
+    },
+    {
+      "name": "Pyrovision-Host-0.2.5-x64-store.msi",
+      "size": 41230000,
+      "sha256": "52f16b7b16a07dae02a42c0bdc871ca34c4a6d2317344e600510893c3d7f5bd6",
+      "kind": "msi-store",
+      "platform": "windows-x64",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5/Pyrovision-Host-0.2.5-x64-store.msi"
+      ]
+    },
+    {
+      "name": "pyrovision-0.2.5-1-x86_64.pkg.tar.zst",
+      "size": 19700000,
+      "sha256": "068a5981676b9d9490b866f4dad2b136bb60803c71f424b6dbe62da0c1f1ae99",
+      "kind": "arch-pkg",
+      "platform": "linux-x86_64-arch",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5/pyrovision-0.2.5-1-x86_64.pkg.tar.zst"
+      ]
+    },
+    {
+      "name": "pyrovision_0.2.5-1_amd64.deb",
+      "size": 18000000,
+      "sha256": "db932c209fb16ba431752683ccc9c131bdaa2707051deae10829da59d9c28181",
+      "kind": "deb",
+      "platform": "debian-13-amd64",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5/pyrovision_0.2.5-1_amd64.deb"
+      ]
+    },
+    {
+      "name": "pyrovision-tv-0.2.5.apk",
+      "size": 9100000,
+      "sha256": "de7c1e89e4cde45db9c88294418f9e89b6dc7acbafc278fba4e525e429af9740",
+      "kind": "apk",
+      "platform": "android",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5/pyrovision-tv-0.2.5.apk"
+      ]
+    },
+    {
+      "name": "pyrovision-source-0.2.5.tar.gz",
+      "size": 52000000,
+      "sha256": "db7554ebc29aaffb591b3c7c4263b622001b64fc6f0c12b6facd5fdc5f482d87",
+      "kind": "source-bundle",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/source/pyrovision-source-0.2.5.tar.gz"
+      ]
+    },
+    {
+      "name": "Pyrovision-Host-LICENSE.txt",
+      "size": 4200,
+      "sha256": "d986134d2523c4ae9c0334c7378c3c0c9914bc25a287dd2be102fab750004b82",
+      "kind": "host-licence",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5/Pyrovision-Host-LICENSE.txt"
+      ]
+    }
+  ]
+}

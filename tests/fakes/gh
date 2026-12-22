@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Stand-in for the few `gh` calls tools/github-release.sh makes, for the tests only.
+
+State: $FAKE_GH/releases.json (a list of releases as the REST API shows them). Every call that
+changes something is logged in $FAKE_GH/calls.log. FAKE_GH_FAIL_UPLOAD_AFTER=N makes the
+(N+1)th upload fail. FAKE_GH_NOT_IMMUTABLE=1 shows a published release as not immutable yet. FAKE_GH_LIST_LAG=N: the
+N list reads after each change still show the releases as they were before it. A published
+release refuses uploads (immutable releases).
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+root = os.environ["FAKE_GH"]
+state_file = os.path.join(root, "releases.json")
+args = sys.argv[1:]
+rels = json.load(open(state_file)) if os.path.exists(state_file) else []
+
+
+lag_file = os.path.join(root, "lag.json")
+
+
+def save():
+    lag = int(os.environ.get("FAKE_GH_LIST_LAG", "0"))
+    if lag:
+        old = json.load(open(state_file)) if os.path.exists(state_file) else []
+        with open(lag_file, "w") as f:
+            json.dump([lag, old], f)
+    with open(state_file, "w") as f:
+        json.dump(rels, f)
+
+
+def listed():
+    """The releases as the list shows them: the old ones while a change is still lagging."""
+    if os.path.exists(lag_file):
+        left, old = json.load(open(lag_file))
+        if left:
+            with open(lag_file, "w") as f:
+                json.dump([left - 1, old], f)
+            return old
+    return rels
+
+
+def log(line):
+    with open(os.path.join(root, "calls.log"), "a") as f:
+        f.write(line + "\n")
+
+
+def find(tag):
+    for r in rels:
+        if r["tag_name"] == tag:
+            return r
+    print(f"release not found: {tag}", file=sys.stderr)
+    sys.exit(1)
+
+
+def api(path):
+    """The few REST reads the workflows make. $FAKE_GH/runs/N.json is run N (the test writes
+    it); $FAKE_GH/oidc_use_default holds true or false (default true)."""
+    m = re.fullmatch(r"repos/[^/]+/[^/]+/actions/runs/(\d+)", path)
+    if m:
+        p = os.path.join(root, "runs", m.group(1) + ".json")
+        if not os.path.exists(p):
+            print("gh: Not Found (HTTP 404)", file=sys.stderr)
+            sys.exit(1)
+        return json.load(open(p))
+    if re.fullmatch(r"repos/[^/]+/[^/]+/actions/oidc/customization/sub", path):
+        p = os.path.join(root, "oidc_use_default")
+        d = open(p).read().strip() != "false" if os.path.exists(p) else True
+        return {"use_default": d} if d else {"use_default": False, "include_claim_keys": ["job_workflow_ref"]}
+    m = re.fullmatch(r"repos/[^/]+/[^/]+/releases/tags/(.+)", path)
+    if m:
+        return find(m.group(1))
+    m = re.fullmatch(r"repos/([^/]+/[^/]+)/releases(\?.*)?", path)
+    if m:  # the releases repo holds the releases; any other repo (the source repo) has none
+        return list(reversed(listed())) if m.group(1) == os.environ.get("GITHUB_REPOSITORY") else []
+    print(f"fake gh: unsupported api {path}", file=sys.stderr)
+    sys.exit(2)
+
+
+if args[0] == "api":
+    out = api(args[1])
+    if os.environ.get("FAKE_GH_NOT_IMMUTABLE") == "1":  # GitHub marks it late (REHEARSAL.md test 24)
+        for r in out if isinstance(out, list) else [out]:
+            if isinstance(r, dict) and "immutable" in r:
+                r["immutable"] = False
+    if "--jq" in args:
+        r = subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=json.dumps(out),
+                           capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.exit(r.returncode)
+    print(json.dumps(out))
+elif args[:2] == ["release", "create"]:
+    tag = args[2]
+    if any(r["tag_name"] == tag for r in rels):
+        print("a release with this tag exists", file=sys.stderr)
+        sys.exit(1)
+    rels.append({"tag_name": tag, "draft": "--draft" in args, "prerelease": "--prerelease" in args,
+                 "target_commitish": args[args.index("--target") + 1], "assets": [],
+                 "html_url": f"https://github.invalid/releases/tag/{tag}"})
+    save()
+    log(f"create {tag}")
+elif args[:2] == ["release", "upload"]:
+    tag, path = args[2], args[3]
+    r = find(tag)
+    if not r["draft"]:
+        print("Cannot upload assets to an immutable release", file=sys.stderr)
+        sys.exit(1)
+    limit = os.environ.get("FAKE_GH_FAIL_UPLOAD_AFTER")
+    count_file = os.path.join(root, "count")
+    n = int(open(count_file).read()) if os.path.exists(count_file) else 0
+    if limit is not None and n >= int(limit):
+        print("fake upload failure", file=sys.stderr)
+        sys.exit(1)
+    with open(count_file, "w") as f:
+        f.write(str(n + 1))
+    data = open(path, "rb").read()
+    r["assets"].append({"name": os.path.basename(path), "size": len(data),
+                        "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
+    save()
+    log(f"upload {tag} {os.path.basename(path)}")
+elif args[:2] == ["release", "edit"]:
+    r = find(args[2])
+    if "--draft=false" in args:
+        r["draft"] = False
+        r["immutable"] = True
+    save()
+    log(f"edit {args[2]}")
+else:
+    print(f"fake gh: unsupported {args}", file=sys.stderr)
+    sys.exit(2)

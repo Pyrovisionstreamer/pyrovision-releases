@@ -25,8 +25,9 @@
 #   PV_SIGN_LOG        your log of what you signed (default ~/.local/state/pyrovision/signed.log)
 #                      one line per signature: date, namespace, channel, seq, version, SHA-256
 #   PV_PRINCIPAL       default release@pyrovision.app
-#   PV_RELEASE_VERIFY  path of pv-release-verify (optional), with PV_V2_DIR = a copy of the
-#                      published v2/ folder (root chain)
+#   PV_RELEASE_VERIFY  path of pv-release-verify (optional): checks what you signed as the Host does
+#   PV_V2_DIR          the folder that holds root/ for that check (default: this checkout; update it
+#                      to main first). Not a copy of the published v2/: a new root is not in it yet
 #
 # The seq rule (README.md, "The seq rule"; review 4, part A): one seq, one signed file. A seq you
 # signed and did not publish is burned: build again with build.yml's input seq_after set to the
@@ -159,7 +160,10 @@ mv "$SIG.part" "$SIG"
 "$SSHKG" -Y verify -f "$SIGNERS" -I "$PRINCIPAL" -n "$NS" -s "$SIG" < "$J" 2>&1 | safe \
     || die "the signature in $SIG does NOT verify against $SIGNERS (principal $PRINCIPAL): do not publish it. A signature WAS made, and the sign log holds its line (seq $SEQ is used for this file). Check PV_SIGNING_KEY and PV_SIGNERS, move $SIG away, and run this script again on the same release.json"
 if [[ -n ${PV_RELEASE_VERIFY:-} ]]; then
-    "$PV_RELEASE_VERIFY" release "${PV_V2_DIR:?PV_V2_DIR is not set}" "$(jq -er .channel "$J")" "$J" "$SIG" 2>&1 | safe
+    V2=${PV_V2_DIR:-$HERE}
+    python3 -I "$HERE/tools/check-root.py" "$V2/root" --namespace "$NS" --signers "$SIGNERS" --manifest "$J" 2>&1 | safe \
+        || die "$V2/root, $SIGNERS and release.json do not fit together (line above): do not publish $SIG. Update the checkout and $SIGNERS to main, then compare again"
+    "$PV_RELEASE_VERIFY" release "$V2" "$(jq -er .channel "$J")" "$J" "$SIG" 2>&1 | safe
 fi
 echo "release.json sha256 starts: ${H:0:12}"
 echo "sig_b64 for publish.yml:"

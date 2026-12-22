@@ -31,8 +31,24 @@ def tag_of(m):
     return ("v" if m["kind"] == "public" else "drop-") + m["version"]
 
 
+def platforms(m):
+    """The platforms the signed notes name; [] for a published file whose notes have no such line
+    (check-files.py --next refuses one before it is published)."""
+    try:
+        return rj.platforms_of(m["notes"])
+    except rj.Bad:
+        return []
+
+
+def missing_platforms(m):
+    """The platforms the signed notes leave out, for a reader: "Windows", or ""."""
+    named = platforms(m)
+    return ", ".join(p.capitalize() for p in rj.PLATFORMS if p not in named) if named else ""
+
+
 def approval(data, m, warns, run=None, run_date=None):
     out = []
+    without = missing_platforms(m)
     if rj.is_stub(m):
         warns = ["STUB PAYLOAD: rehearsal files, not the app (the first line of the notes says so)"] + list(warns)
     for w in warns:
@@ -48,6 +64,8 @@ def approval(data, m, warns, run=None, run_date=None):
         f"| version | `{m['version']}` (versionCode {m['versionCode']}) |",
         f"| channel, kind | {m['channel']}, {m['kind']} |",
         f"| tag | `{tag_of(m)}` |",
+        f"| platforms | {', '.join(platforms(m)) or '**the notes do not say**'}"
+        + (f"; **nothing for {without}**" if without else "") + " |",
         f"| seq, root_version | {m['seq']}, {m['root_version']} |",
         f"| source commit (Gitea) | `{m['source']['gitea_commit']}` |",
         f"| snapshot tree | `{m['source']['export_tree']}` |",
@@ -75,9 +93,11 @@ def approval(data, m, warns, run=None, run_date=None):
 def page_notes(m, source_repo, principal, namespace):
     tag = tag_of(m)
     json_name = "release.json"
+    without = missing_platforms(m)
     return "\n".join([
         fenced(m["notes"]),  # the notes are plain text; never markdown on the public page
         "",
+        *([f"This release has no files for {without}.", ""] if without else []),
         "---",
         f"Source: signed tag [`{tag}`](https://github.com/{source_repo}/tree/{tag}), "
         f"snapshot tree `{m['source']['export_tree']}`; source bundle attached.",

@@ -55,14 +55,56 @@ env:
   #      files for the installer, the Arch package and the APK, so tag -> build -> release.json
   #      -> signature -> approval -> publish can be tried on throwaway repos. release.json's
   #      notes then start with the stub mark, in the bytes you sign.
-  # Unset (the default): the real build jobs. They are TODO blocks below, so it stops in
-  #      verify-tag. A stub with the production namespace stops there too (review H2), and
-  #      make-release-json, check-files, release-sign.sh and publish.yml each refuse it again.
+  # Unset (the default): the real build jobs (versions to rpm-test below). A stub with the
+  #      production namespace stops in verify-tag (review H2), and make-release-json,
+  #      check-files, release-sign.sh and publish.yml each refuse it again.
   PV_STUB_PAYLOAD: ${{ vars.PV_STUB_PAYLOAD == '1' && '1' || '0' }}
   # ==================================================================================
   RELEASE_NAMESPACE: ${{ vars.RELEASE_NAMESPACE || 'pyrovision-release' }}
   SOURCE_REPO: ${{ vars.SOURCE_REPO || 'Pyrovisionstreamer/pyrovision' }}
   PKG_BASE: ${{ vars.PKG_BASE || 'https://pkg.pyrovision.app' }}
+  # SHA-256 of the app key's certificate, the one in every published APK: under another key no
+  # installed TV app can update in place. The production namespace always gets this value and
+  # ignores the variable; a rehearsal sets the variable to its test key's, or sign-apk stops.
+  APK_CERT_SHA256: >-
+    ${{ (vars.RELEASE_NAMESPACE || 'pyrovision-release') == 'pyrovision-release'
+    && '2d9beeae595053f8fbd20eb4199850e81ec82075595b5014189234913b1e96f1' || vars.APK_CERT_SHA256 }}
+  # versionCode of the last APK published before this workflow (0.2.4): Android installs no lower
+  # or equal one over it
+  TV_VERSION_CODE_ABOVE: "16"
+  # Any job of a run can replace another job's artifact: `permissions: {}` does not take away the
+  # runner's artifact token. So a job outputs the hashes of what it uploads, under the artifact's
+  # name, and each job that downloads it compares.
+  # bash -c "$FILE_SHA256S" _ DIR prints "SHA-256  path;" for every file under DIR
+  FILE_SHA256S: |
+    set -eo pipefail
+    cd "$1"
+    shopt -s globstar dotglob nullglob
+    LC_ALL=C
+    for f in **; do
+      [[ -d $f && ! -L $f ]] || sha256sum -- "$f"
+    done | tr '\n' ';'
+  # bash -c "$SAME_FILES" _ DIR ARTIFACT HASHES stops when DIR does not hold exactly those files
+  SAME_FILES: |
+    have=$(bash -c "$FILE_SHA256S" _ "$1")
+    [[ -n $3 && $have == "$3" ]] && { echo "$2: the files its job uploaded"; exit 0; }
+    echo "::error::artifact $2 is not what its job uploaded: it was replaced, or its hashes are missing"
+    printf 'uploaded: %s\ndownloaded: %s\n' "$3" "$have"
+    exit 1
+  # bash -c "$FREE_DISK" _ GB deletes the runner's SDKs, mounted under /host-free, and stops when
+  # less than GB is free after that
+  FREE_DISK: |
+    shopt -s nullglob dotglob
+    for d in /host-free/*/; do
+      old=("$d"*)
+      (( ${#old[@]} )) || { echo "::warning::$d is empty: the runner image changed, nothing to free there"; continue; }
+      rm -rf "${old[@]}" 2>&1 | tail -n 5
+      left=("$d"*)
+      (( ${#left[@]} == 0 )) || echo "::warning::could not delete all of $d: ${left[*]##*/}"
+    done
+    df -h /
+    free=$(( $(df --output=avail -B1 / | tail -n 1) / 1000000000 ))
+    (( free >= $1 )) || { echo "::error::$free GB of disk free after the cleanup, and this job needs $1 GB"; exit 1; }
 
 jobs:
   verify-tag:
@@ -78,11 +120,17 @@ jobs:
       versionCode: ${{ steps.tag.outputs.versionCode }}
       arch_version: ${{ steps.tag.outputs.arch_version }}
       stub: ${{ steps.tag.outputs.stub }}
+      # "1" for each platform the tag's message names: they decide which jobs run
+      windows: ${{ steps.platforms.outputs.windows }}
+      linux: ${{ steps.platforms.outputs.linux }}
+      android: ${{ steps.platforms.outputs.android }}
       # the attempt this verdict belongs to: every job after this one runs only when it equals
       # its own github.run_attempt. GitHub keeps a job's outputs from the earlier attempt when
       # only other jobs re-run ("Re-run failed jobs", "gh run rerun --job"), and those re-run
       # jobs see the new attempt number: the old verdict then gates nothing (review 7 M1)
       attempt: ${{ steps.tag.outputs.attempt }}
+      # of the tag's notes, which hold the platforms, and its commit's message
+      messages: ${{ steps.src.outputs.messages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,10 +157,6 @@ jobs:
             echo "::error::a STUB PAYLOAD build with the production namespace: set RELEASE_NAMESPACE to pyrovision-release-staging (rehearsal) or unset PV_STUB_PAYLOAD"
             exit 1
           fi
-          if [[ $PV_STUB_PAYLOAD != 1 ]]; then
-            echo "::error::PV_STUB_PAYLOAD is off but the real build jobs are still TODO blocks"
-            exit 1
-          fi
       - id: src
         name: your signature on the tag, and the tag on the source repo's main
         env:
@@ -125,6 +169,8 @@ jobs:
           # the keys as they are now on main, not at this run's commit: a re-run keeps its
           # commit, and a key you removed must stop at once (review 6 M2)
           tools/main-signers.sh "$RUNNER_TEMP/allowed_signers"
+          # no Host takes a release signed by a key that is not the newest root's
+          python3 tools/check-root.py root --namespace "$RELEASE_NAMESPACE" --signers "$RUNNER_TEMP/allowed_signers"
           # this repo's reviewed copy of the checker, never one from the tag
           python3 tools/release-verify-tag.py "$TAG" --repo src --allowed-signers "$RUNNER_TEMP/allowed_signers" --kind "$KIND"
           C=$(git -C src rev-parse "refs/tags/$TAG^{commit}")
@@ -137,6 +183,8 @@ jobs:
           git -C src cat-file tag "refs/tags/$TAG" > messages/tag-object.txt
           git -C src cat-file commit "$C" > messages/commit-object.txt
           { echo "commit=$C"; echo "tree=$(git -C src rev-parse "$C^{tree}")"; } >> "$GITHUB_OUTPUT"
+          sums=$(bash -c "$FILE_SHA256S" _ messages)
+          echo "messages=$sums" >> "$GITHUB_OUTPUT"
       - name: the tag is above what is published, and was signed in the last 7 days
         env:
           TAG: ${{ inputs.tag }}
@@ -148,6 +196,17 @@ jobs:
           # is young; a re-run of other jobs alone skips them (the `attempt` output above).
           python3 tools/make-release-json.py check-fresh "$TAG" --tag-object messages/tag-object.txt \
             --published pub ${SEQ_AFTER:+--seq-after "$SEQ_AFTER"}
+      - id: platforms
+        name: the platforms your tag names, and a build job for each
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 tools/make-release-json.py platforms "$TAG" --tag-object messages/tag-object.txt > platforms.env
+          cat platforms.env | tee -a "$GITHUB_OUTPUT"
+          if [[ $PV_STUB_PAYLOAD != 1 ]] && grep -qx windows=1 platforms.env; then
+            echo "::error::the tag names windows, and build.yml has no Windows build job yet"
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: messages
@@ -172,11 +231,15 @@ jobs:
     permissions: {}
     outputs:
       apk: ${{ steps.apk.outputs.apk }}
+      win-unsigned: ${{ steps.hashes.outputs.win-unsigned }}
+      apk-unsigned: ${{ steps.hashes.outputs.apk-unsigned }}
+      other-files: ${{ steps.hashes.outputs.other-files }}
     env:
       COMMIT: ${{ needs.verify-tag.outputs.commit }}
       VERSION: ${{ needs.verify-tag.outputs.version }}
       CODE: ${{ needs.verify-tag.outputs.versionCode }}
       ARCH_VERSION: ${{ needs.verify-tag.outputs.arch_version }}
+      LINUX: ${{ needs.verify-tag.outputs.linux }}
     steps:
       - name: source bundle of the tagged commit, and stand-in files
         run: |
@@ -185,9 +248,12 @@ jobs:
           mkdir -p out/win out/other out/apk
           git -C src archive --format=tar.gz --prefix="pyrovision-source-$VERSION/" \
             -o "$PWD/out/other/pyrovision-source-$VERSION.tar.gz" "$COMMIT"
-          name="pyrovision-$ARCH_VERSION-1-x86_64.pkg.tar.zst"
-          printf 'PYROVISION STUB PAYLOAD %s from %s\n' "$name" "$COMMIT" > "out/other/$name"
+          if [[ $LINUX == 1 ]]; then
+            name="pyrovision-$ARCH_VERSION-1-x86_64.pkg.tar.zst"
+            printf 'PYROVISION STUB PAYLOAD %s from %s\n' "$name" "$COMMIT" > "out/other/$name"
+          fi
       - id: apk
+        if: needs.verify-tag.outputs.android == '1'
         name: a minimal real APK (no code), so the APK signing test has one
         run: |
           apk="out/apk/pyrovision-tv-$VERSION.apk"
@@ -209,7 +275,8 @@ jobs:
             printf 'PYROVISION STUB PAYLOAD %s (not an APK)\n' "$VERSION" > "$apk"
           fi
           echo "apk=1" >> "$GITHUB_OUTPUT"
-      - name: a minimal real MSI (installs one text file), so the Azure signing test has one
+      - if: needs.verify-tag.outputs.windows == '1'
+        name: a minimal real MSI (installs one text file), so the Azure signing test has one
         run: |
           # MSI ProductVersion X.Y.(Z*100+NN) (design section 6)
           PV="$((CODE / 1000000)).$((CODE / 10000 % 100)).$((CODE % 10000))"
@@ -243,7 +310,17 @@ jobs:
             echo "::warning::wixl could not build the stub MSI: a text stand-in instead; the Azure MSI test (12) needs a real one"
             printf 'PYROVISION STUB PAYLOAD %s (not an MSI)\n' "$VERSION" > "$msi"
           fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: hashes
+        name: SHA-256 of the files, for the jobs that read them
+        run: |
+          sums=$(bash -c "$FILE_SHA256S" _ out/win)
+          echo "win-unsigned=$sums" | tee -a "$GITHUB_OUTPUT"
+          sums=$(bash -c "$FILE_SHA256S" _ out/apk)
+          echo "apk-unsigned=$sums" | tee -a "$GITHUB_OUTPUT"
+          sums=$(bash -c "$FILE_SHA256S" _ out/other)
+          echo "other-files=$sums" | tee -a "$GITHUB_OUTPUT"
+      - if: needs.verify-tag.outputs.windows == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: win-unsigned
           path: out/win/
@@ -252,7 +329,8 @@ jobs:
           # reviewer since 2026-12-11, so nothing waits); 7 days kept from when it could wait
           # for a tap: nothing here is code-signed (OPEN.md 37)
           retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: needs.verify-tag.outputs.android == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: apk-unsigned
           path: out/apk/
@@ -271,30 +349,631 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------------------------
-  # TODO (after the rehearsal): the real build jobs. Port, do not copy blindly, today's steps
-  # from the product repo's .gitea/workflows/release.yml. Each job fetches SOURCE_REPO at
-  # needs.verify-tag.outputs.commit, holds no secret and no identity (permissions: {}), runs the
-  # source repo's own build scripts, and uploads its files as an artifact:
-  #   versions  today's job `versions`: scripts/release.py check --tag, the public source archive
-  #             (scripts/public-export.py archive and check-archive), the Host licence file
-  #             (scripts/release.py host-licence) -> pyrovision-source-<v>.tar.gz,
-  #             Pyrovision-Host-LICENSE.txt
-  #   engine    today's job `engine` (Arch container): makepkg with the unit tests, size budget,
-  #             licence files and auto-installer checks, the engine's Corresponding Source
-  #             bundle -> pyrovision-<v>-<rel>-x86_64.pkg.tar.zst
-  #   host      today's job `host`: deb, rpm (AppImage is not a release.json kind yet: OPEN.md)
-  #   tv        today's job `tv`: release APK and the Play App Bundle, unsigned, 16 KB page check,
-  #             the PyroWave Corresponding Source and the TV source scrub
-  #             -> artifact apk-unsigned (the APK and the AAB) for sign-apk below
-  #   windows   the MSI build on windows-2025 (today in host-app.yml and release.yml's Windows
-  #             steps) -> artifact win-unsigned for sign-windows below
-  #   (no `tools` job: publish.yml runs no program this build made, review M1; the app's own
-  #   verifier runs on your PC in release-sign.sh, PV_RELEASE_VERIFY, built from a reviewed tree)
-  # Then replace stub-payload in the `needs` and `if` of sign-windows, sign-apk and manifest
-  # (sign-apk's `apk` output: from the tv job). Keep `needs.verify-tag.result == 'success'` and
-  # `needs.verify-tag.outputs.attempt == github.run_attempt` in the if: of every build job, every
-  # signing job and manifest (the gate of review 6 M1, in the same attempt: review 7 M1).
+  # The real build jobs (PV_STUB_PAYLOAD off). Each fetches SOURCE_REPO at the commit whose tag
+  # verify-tag checked, runs that tree's own build scripts, and uploads its files. They run code
+  # from the source repo and from package mirrors, so they hold no secret, no identity and no
+  # token (permissions: {}, no environment). Images are pinned by digest, single downloads by
+  # SHA-256; distribution packages come from the distributions' signed repositories, unpinned:
+  # a package must link what users' systems have now.
+  # A platform's jobs run when the tag names it. There is no Windows job yet, so verify-tag stops a
+  # real build whose tag names windows.
   # ---------------------------------------------------------------------------------------------
+  versions:
+    name: versions, source bundle, licence
+    needs: verify-tag
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      source-files: ${{ steps.hashes.outputs.source-files }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ needs.verify-tag.outputs.commit }}
+      VERSION: ${{ needs.verify-tag.outputs.version }}
+    steps:
+      - name: the tagged commit of the source repo
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/$SOURCE_REPO" "$COMMIT"
+          git -C src checkout -q --detach "$COMMIT"
+      - name: every version in the tree is the tag's
+        run: |
+          # not release.py's `check`: that one reads files the public tree leaves out
+          python3 -B - "$VERSION" <<'EOF'
+          import re, sys
+          sys.path.insert(0, "src/scripts")
+          import release
+          want = re.sub(r"-e[0-9]+$", "", sys.argv[1])
+          v = release.versions()
+          bad = [f"{k} is {x!r}" for k, x in v.items()
+                 if (k == "product" or k.startswith("host.") or k == "tv.versionName") and x != want]
+          if v["engine.pkgver"] != release.want_pkgver(want):
+              bad.append(f"engine.pkgver is {v['engine.pkgver']!r}")
+          for line in bad:
+              print(f"::error::the tag says {want}, but {line}")
+          print(v)
+          sys.exit(1 if bad else 0)
+          EOF
+          python3 -B src/scripts/ci/check-engine-package.py --source-only
+          python3 -B src/scripts/ci/check-patch-index.py
+      - name: source bundle and licence
+        run: |
+          mkdir out
+          git -C src archive --format=tar.gz --prefix="pyrovision-source-$VERSION/" \
+            -o "$PWD/out/pyrovision-source-$VERSION.tar.gz" "$COMMIT"
+          git -C src show "$COMMIT:host/app/LICENSE" > out/Pyrovision-Host-LICENSE.txt
+          [[ -s out/Pyrovision-Host-LICENSE.txt ]]
+      - id: hashes
+        name: SHA-256 of the files, for the jobs that read them
+        run: |
+          sums=$(bash -c "$FILE_SHA256S" _ out)
+          echo "source-files=$sums" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-files
+          path: out/
+          if-no-files-found: error
+          # unsigned; read by later jobs of this run, one of which waits for your tap: 7 days
+          retention-days: 7
+
+  engine:
+    name: Arch package, engine source
+    needs: [verify-tag, versions]
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.versions.result == 'success' && needs.verify-tag.outputs.linux == '1' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel-20261108.0.623074@sha256:fa2d4ce3310ddd90a4208e5168be8ad367da5129af1245f38fd2d803bcbe3239
+      # the TLS tests hold about 4,000 sockets open; Docker's default soft limit is 1024
+      options: --ulimit nofile=65536:65536
+      # The runner's own SDKs, mounted so that the first step can free their disk space
+      volumes:
+        - /usr/share/dotnet:/host-free/dotnet
+        - /usr/local/lib/android:/host-free/android
+        - /opt/ghc:/host-free/ghc
+        - /usr/local/.ghcup:/host-free/ghcup
+    timeout-minutes: 350
+    permissions: {}
+    outputs:
+      engine-files: ${{ steps.hashes.outputs.engine-files }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ needs.verify-tag.outputs.commit }}
+      VERSION: ${{ needs.verify-tag.outputs.version }}
+      ARCH_VERSION: ${{ needs.verify-tag.outputs.arch_version }}
+      # engine/scripts/build.sh's list: these four, with PTX for newer GPUs
+      CUDA_ARCHITECTURES: dist
+      CUDA_WANT: 75 86 89 120
+      # fewer tests at once than compile jobs: some have 15 s steps that time out on a busy runner
+      CTEST_PARALLEL_LEVEL: "2"
+      PACKAGE_BUDGET_MB: "35"
+    steps:
+      - name: free disk space
+        run: |
+          # the finished job held 18.4 GB; GitHub guarantees 14
+          bash -c "$FREE_DISK" _ 22
+      - name: build dependencies
+        run: |
+          pacman -Syy --noconfirm --needed archlinux-keyring
+          pacman -Syu --noconfirm --needed \
+            git nodejs npm jq xorg-server-xvfb cmake ninja cuda python python-jinja shaderc \
+            appstream appstream-glib desktop-file-utils rust webkit2gtk-4.1 libsoup3 \
+            avahi curl gcc-libs glib2 gtk3 hicolor-icon-theme libayatana-appindicator libcap \
+            libdrm libevdev libglvnd libmfx libnotify libpipewire libpulse libva libx11 \
+            libxcb libxext libxfixes libxrandr libxtst mesa miniupnpc numactl openssl opus \
+            qt6-base qt6-svg sqlite udev vulkan-headers vulkan-icd-loader wayland which boost zstd \
+            openssl-3
+          # 3 GB; not pacman -Scc: with --noconfirm it takes its own default answer, no
+          rm -rf /var/cache/pacman/pkg/*
+      - name: the tagged commit of the source repo
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/$SOURCE_REPO" "$COMMIT"
+          git -C src checkout -q --detach "$COMMIT"
+      # makepkg refuses root, and records its folder in the package: a fixed path, not the runner's
+      - name: the build user and its work tree
+        run: |
+          useradd -m builder
+          git config --system --add safe.directory '*'
+          git -C src branch -f ci-build HEAD
+          git -C src worktree add -q --detach /build/pyrovision ci-build
+          chown -R builder: src /build/pyrovision
+          {
+            echo "PYROVISION_SOURCE=git+file://$PWD/src#branch=ci-build"
+            echo "PKG_DIR=/build/pyrovision/engine/packaging/arch"
+            echo "ENGINE_SRC=/build/pyrovision/engine/packaging/arch/src/pyrovision/engine"
+            echo "BUILD_JOBS=$(bash src/scripts/ci/build-jobs.sh)"
+            echo "PV_LTO_JOBS=$(bash src/scripts/ci/test-jobs.sh 8)"
+          } >> "$GITHUB_ENV"
+      - name: sources and patches
+        run: |
+          # a drop's -eNN, which VERSION does not hold; empty for a public release
+          drop=
+          [[ $VERSION =~ -(e[0-9]{2})$ ]] && drop=${BASH_REMATCH[1]}
+          echo "PYROVISION_DROP=$drop" >> "$GITHUB_ENV"
+          # both makepkg calls need it: each runs pkgver() and writes the result into the PKGBUILD
+          (cd "$PKG_DIR" && runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" PYROVISION_DROP="$drop" \
+            makepkg --nobuild --noconfirm)
+          # now, not after the build: "release names" checks the finished package
+          grep -qx "pkgver=$ARCH_VERSION" "$PKG_DIR/PKGBUILD" \
+            || { echo "::error::the PKGBUILD's $(grep '^pkgver=' "$PKG_DIR/PKGBUILD") is not the tag's $ARCH_VERSION"; exit 1; }
+          # for the source bundle, and so that the package carries FFmpeg's licence files
+          (cd src && runuser -u builder -- scripts/ci/engine-source.sh fetch "$ENGINE_SRC")
+      - name: build, unit tests, package
+        run: |
+          source /etc/profile   # cuda's PATH
+          with_x=$PWD/src/scripts/ci/with-xvfb.sh
+          cd "$PKG_DIR"
+          chown -R builder: src
+          "$with_x" runuser -u builder -- env PYROVISION_SOURCE="$PYROVISION_SOURCE" \
+            CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" PV_LTO_JOBS="$PV_LTO_JOBS" \
+            CTEST_PARALLEL_LEVEL="$CTEST_PARALLEL_LEVEL" _run_unit_tests=true PYROVISION_DROP="$PYROVISION_DROP" \
+            _cuda_architectures="$CUDA_ARCHITECTURES" makepkg --noextract --noconfirm
+          rm -f pyrovision-debug-*.pkg.tar.zst
+          package=(pyrovision-[0-9]*.pkg.tar.zst)
+          (( ${#package[@]} == 1 )) || { echo "::error::expected one package, got: $(echo *.pkg.tar.zst)"; exit 1; }
+          echo "PACKAGE=$PKG_DIR/${package[0]}" >> "$GITHUB_ENV"
+          # as the build user: the engine refuses to start as root
+          runuser -u builder -- "$ENGINE_SRC/work/build/vibepollo" --version
+          df -h /
+      - name: package checks
+        run: |
+          status=0
+          cd src
+          scripts/ci/check-size.sh Package "$PACKAGE_BUDGET_MB" "$PACKAGE" || status=1
+          scripts/ci/check-licences.sh --release engine "$PACKAGE" || status=1
+          scripts/ci/check-licences.sh --release host "$PACKAGE" || status=1
+          python3 -B scripts/ci/check-engine-package.py "$PACKAGE" || status=1
+          python3 -B scripts/ci/test-installer.py "$PACKAGE" || status=1
+          python3 -B scripts/ci/check-package-openssl.py "$PACKAGE" || status=1
+          exit $status
+      - name: the CUDA code in the engine
+        run: |
+          # every architecture of the list, or some users' GPUs get no CUDA capture
+          /opt/cuda/bin/cuobjdump --list-elf "$ENGINE_SRC/work/build/vibepollo" | tee cuda.txt
+          for a in $CUDA_WANT; do
+            grep -q "sm_$a\b" cuda.txt || { echo "::error::no CUDA code for sm_$a in the engine"; exit 1; }
+          done
+      - name: engine source, checked from the bundle alone
+        run: |
+          mkdir out bundle
+          chown builder: bundle
+          (cd src && runuser -u builder -- scripts/ci/engine-source.sh bundle "$ENGINE_SRC" "$OLDPWD/bundle" --public-tree)
+          # the check unpacks a second source tree
+          rm -rf "$ENGINE_SRC/work/build"
+          CHECK_DIR="$PWD/bundle-check" src/scripts/ci/check-source-bundle.sh \
+            bundle/pyrovision-engine-*-source.tar.zst --configure --public-tree
+          df -h /
+      - name: release names
+        run: |
+          # The epoch goes from the file name only: GitHub may rewrite a ":", and an artifact can't
+          # hold one. Inside, the version must keep it, or pacman orders the package below every
+          # installed 2:... one; the update feed's tool compares it with the file name.
+          pkgver=$(bsdtar -xOf "$PACKAGE" .PKGINFO | sed -n 's/^pkgver = //p')
+          rel=${pkgver#"2:$ARCH_VERSION-"}
+          [[ $rel != "$pkgver" && $rel =~ ^[1-9][0-9]*$ ]] \
+            || { echo "::error::the package's .PKGINFO says pkgver = $pkgver, not 2:$ARCH_VERSION-<pkgrel>"; exit 1; }
+          cp "$PACKAGE" "out/pyrovision-$ARCH_VERSION-$rel-x86_64.pkg.tar.zst"
+          cp bundle/pyrovision-engine-*-source.tar.zst "out/pyrovision-engine-source-$VERSION.tar.zst"
+      - id: hashes
+        name: SHA-256 of the files, for the jobs that read them
+        run: |
+          sums=$(bash -c "$FILE_SHA256S" _ out)
+          echo "engine-files=$sums" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-files
+          path: out/
+          if-no-files-found: error
+          # unsigned; read by later jobs of this run, one of which waits for your tap: 7 days
+          retention-days: 7
+
+  tv:
+    name: APK, AAB, TV source
+    needs: [verify-tag, versions]
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.versions.result == 'success' && needs.verify-tag.outputs.android == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {}
+    outputs:
+      apk-unsigned: ${{ steps.hashes.outputs.apk-unsigned }}
+      tv-files: ${{ steps.hashes.outputs.tv-files }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ needs.verify-tag.outputs.commit }}
+      VERSION: ${{ needs.verify-tag.outputs.version }}
+      # release.json's number for this version; the tree's own is a developer build's
+      VERSION_CODE: ${{ needs.verify-tag.outputs.versionCode }}
+      # tv/app/build.gradle: compileSdk, buildToolsVersion, ndkVersion
+      SDK_PARTS: platforms/android-37.0 build-tools/37.0.0 ndk/30.0.16248370
+      TV_APK_BUDGET_MB: "30"
+      TV_AAB_BUDGET_MB: "20"
+    steps:
+      - name: the tagged commit of the source repo
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/$SOURCE_REPO" "$COMMIT"
+          git -C src checkout -q --detach "$COMMIT"
+      - name: Java 17 and the Android SDK of the runner image
+        run: |
+          echo "JAVA_HOME=${JAVA_HOME_17_X64:?the runner image has no Java 17}" >> "$GITHUB_ENV"
+          : "${ANDROID_HOME:?the runner image has no Android SDK}"
+          missing=()
+          for p in $SDK_PARTS; do [[ -d $ANDROID_HOME/$p ]] || missing+=("${p/\//;}"); done
+          if (( ${#missing[@]} )); then
+            echo "::warning::not in the runner image, installed now: ${missing[*]}"
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${missing[@]}"
+          fi
+      - name: the PyroWave reference frame is a measured one
+        run: python3 -I -B src/tv/tools/pyrowave/reference_tool.py check --require-measured
+      - name: source of the prebuilt PyroWave library
+        run: |
+          export PV_SCRATCH="$RUNNER_TEMP/pv-dev"
+          mkdir tv-source
+          src/tv/tools/build-pyrowave.sh --source-bundle tv-source
+          CHECK_DIR="$PWD/tv-source-check" src/scripts/ci/check-tv-source-bundle.sh --public-tree \
+            tv-source/pyrovision-tv-pyrowave-*-source.tar.zst
+      - name: tests, release APK and Play App Bundle, unsigned
+        run: |
+          cd src/tv
+          bash ./gradlew --no-daemon --stacktrace -Ppyro.signing=none -Ppyro.versionCode="$VERSION_CODE" testDebugUnitTest assembleRelease
+          bash ./gradlew --no-daemon --stacktrace -Ppyro.signing=none -Ppyro.versionCode="$VERSION_CODE" \
+            -Ppyro.store=play testDebugUnitTest bundleRelease
+      - name: sizes, licence files, 16 KB pages, release names
+        run: |
+          shopt -s nullglob
+          apks=(src/tv/app/build/outputs/apk/release/*.apk)
+          aabs=(src/tv/app/build/outputs/bundle/release/*.aab)
+          (( ${#apks[@]} == 1 && ${#aabs[@]} == 1 )) \
+            || { echo "::error::expected one APK and one AAB, got: ${apks[*]} ${aabs[*]}"; exit 1; }
+          # sign-apk checks it again; here it stops before a tap is asked for
+          badging=$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "${apks[0]}")
+          [[ $badging =~ ^package:\ .*\ versionCode=\'([0-9]+)\'\ versionName=\'([^\']*)\' ]] \
+            || { echo "::error::the APK has no versionCode"; exit 1; }
+          echo "the APK: versionName ${BASH_REMATCH[2]}, versionCode ${BASH_REMATCH[1]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ ${BASH_REMATCH[1]} == "$VERSION_CODE" ]] \
+            || { echo "::error::versionCode ${BASH_REMATCH[1]} is not the tag's $VERSION_CODE"; exit 1; }
+          (( BASH_REMATCH[1] > TV_VERSION_CODE_ABOVE )) \
+            || { echo "::error::versionCode ${BASH_REMATCH[1]} is not above $TV_VERSION_CODE_ABOVE"; exit 1; }
+          status=0
+          src/scripts/ci/check-size.sh 'TV APK' "$TV_APK_BUDGET_MB" "${apks[0]}" || status=1
+          src/scripts/ci/check-size.sh 'TV App Bundle' "$TV_AAB_BUDGET_MB" "${aabs[0]}" || status=1
+          src/scripts/ci/check-licences.sh --release tv "${apks[0]}" "${aabs[0]}" || status=1
+          python3 -I src/scripts/ci/check-elf-alignment.py "${aabs[0]}" || status=1
+          (( status == 0 )) || exit 1
+          mkdir -p out/apk out/other
+          cp "${apks[0]}" "out/apk/pyrovision-tv-$VERSION.apk"
+          cp "${aabs[0]}" "out/apk/pyrovision-tv-$VERSION.aab"
+          cp tv-source/pyrovision-tv-pyrowave-*-source.tar.zst "out/other/pyrovision-tv-source-$VERSION.tar.zst"
+      - id: hashes
+        name: SHA-256 of the files, for the jobs that read them
+        run: |
+          sums=$(bash -c "$FILE_SHA256S" _ out/apk)
+          echo "apk-unsigned=$sums" | tee -a "$GITHUB_OUTPUT"
+          sums=$(bash -c "$FILE_SHA256S" _ out/other)
+          echo "tv-files=$sums" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-unsigned
+          path: out/apk/
+          if-no-files-found: error
+          # read by the job "Android files signed", which waits for your tap: 7 days to approve it
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tv-files
+          path: out/other/
+          if-no-files-found: error
+          # unsigned; read by later jobs of this run, one of which waits for your tap: 7 days
+          retention-days: 7
+
+  host:
+    name: Host binary for deb and rpm
+    needs: [verify-tag, versions]
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.versions.result == 'success' && needs.verify-tag.outputs.linux == '1' }}
+    # Ubuntu 24.04: its glibc is older than Debian 13's and Fedora's, so one binary fits both
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {}
+    outputs:
+      sha256: ${{ steps.binary.outputs.sha256 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ needs.verify-tag.outputs.commit }}
+      RUST_VERSION: "1.100.0"
+      RUST_SHA256: 98ee6bec240e1cfe944f17e7092412dc5ef6e008484bb668c6936d35a7d15acd
+      NODE_VERSION: "24.24.0"
+      NODE_SHA256: e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: the tagged commit of the source repo
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/$SOURCE_REPO" "$COMMIT"
+          git -C src checkout -q --detach "$COMMIT"
+      - name: Ubuntu packages
+        run: src/scripts/ci/host-packages.sh
+      - name: Rust and Node, pinned by hash
+        run: |
+          rust=rust-$RUST_VERSION-x86_64-unknown-linux-gnu node=node-v$NODE_VERSION-linux-x64
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-max-time 300 -o rust.tar.xz "https://static.rust-lang.org/dist/$rust.tar.xz"
+          curl -fsSL --retry 5 --retry-max-time 300 -o node.tar.xz "https://nodejs.org/dist/v$NODE_VERSION/$node.tar.xz"
+          printf '%s  %s\n' "$RUST_SHA256" rust.tar.xz "$NODE_SHA256" node.tar.xz | sha256sum -c -
+          tar -xJf rust.tar.xz
+          tar -xJf node.tar.xz
+          "$rust/install.sh" --prefix="$PWD/rust" --disable-ldconfig \
+            --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu > /dev/null
+          rm -rf "$rust" rust.tar.xz node.tar.xz
+          printf '%s\n' "$PWD/rust/bin" "$PWD/$node/bin" >> "$GITHUB_PATH"
+      - name: tests and third-party notices
+        run: |
+          rustc --version; node --version
+          cd src/host/app
+          # no install scripts: the build needs none
+          npm ci --no-audit --no-fund --ignore-scripts
+          npm run build
+          cargo test --workspace --locked
+          cargo fetch --locked
+          python3 -B ../../scripts/host-notices.py --check
+      - id: binary
+        name: release binary
+        run: |
+          cd src/host/app
+          npx tauri build --no-bundle -- --locked
+          mkdir "$OLDPWD/out"
+          cp target/release/pyrovision-host "$OLDPWD/out/"
+          sha=$(sha256sum target/release/pyrovision-host | cut -d' ' -f1)
+          echo "sha256=$sha" | tee -a "$GITHUB_OUTPUT"
+          df -h /
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-binary
+          path: out/
+          if-no-files-found: error
+          # read by deb and rpm, hours later at most, in this run
+          retention-days: 1
+
+  deb:
+    name: deb packages (Debian 13)
+    needs: [verify-tag, host]
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.host.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie-20261123@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+      # The runner's own SDKs, mounted so that the first step can free their disk space
+      volumes:
+        - /usr/share/dotnet:/host-free/dotnet
+        - /usr/local/lib/android:/host-free/android
+        - /opt/ghc:/host-free/ghc
+        - /usr/local/.ghcup:/host-free/ghcup
+    timeout-minutes: 350
+    permissions: {}
+    outputs:
+      deb-packages: ${{ steps.hashes.outputs.deb-packages }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ needs.verify-tag.outputs.commit }}
+      CUDA_ARCHITECTURES: dist
+      PACKAGE_BUDGET_MB: "35"
+    steps:
+      - name: free disk space
+        run: |
+          # the finished job held 5.4 GB
+          bash -c "$FREE_DISK" _ 8
+      - name: git
+        run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates
+      - name: the tagged commit of the source repo
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/$SOURCE_REPO" "$COMMIT"
+          git -C src checkout -q --detach "$COMMIT"
+      - name: build dependencies and CUDA
+        run: |
+          # NVIDIA's repository, by the key pinned in the script
+          src/engine/packaging/linux/build-deps.sh debian
+          git config --system --add safe.directory '*'
+          echo "BUILD_JOBS=$(bash src/scripts/ci/build-jobs.sh)" >> "$GITHUB_ENV"
+      - name: build the engine
+        run: |
+          src/engine/packaging/linux/ci-build-engine.sh
+          df -h /
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: host-binary
+          path: host-binary
+      - name: package and check
+        env:
+          HOST_SHA256: ${{ needs.host.outputs.sha256 }}
+        run: |
+          echo "$HOST_SHA256  host-binary/pyrovision-host" | sha256sum -c -
+          chmod +x host-binary/pyrovision-host
+          linux=src/engine/packaging/linux
+          "$linux/stage.sh" engine src/engine stage
+          "$linux/stage.sh" host host-binary/pyrovision-host stage
+          "$linux/build-deb.sh" stage out
+          # the older pair the install test upgrades from; never released
+          "$linux/build-deb.sh" --previous stage out/previous
+          cp "$linux/test-install.sh" out/
+          status=0
+          src/scripts/ci/check-size.sh 'deb package' "$PACKAGE_BUDGET_MB" out/*.deb || status=1
+          src/scripts/ci/check-licences.sh --release engine out/pyrovision-engine_*.deb || status=1
+          src/scripts/ci/check-licences.sh --release host out/pyrovision_*.deb || status=1
+          exit $status
+      - id: hashes
+        name: SHA-256 of the files, for the jobs that read them
+        run: |
+          sums=$(bash -c "$FILE_SHA256S" _ out)
+          echo "deb-packages=$sums" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb-packages
+          path: out/
+          if-no-files-found: error
+          # read minutes later by the install test; not a release file
+          retention-days: 1
+
+  deb-test:
+    name: deb install, upgrade, remove in a clean Debian 13
+    needs: [verify-tag, deb]
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.deb.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie-20261123@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+    timeout-minutes: 30
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deb-packages
+          path: packages
+      - name: deb-packages as its job uploaded it
+        env:
+          HASHES: ${{ needs.deb.outputs.deb-packages }}
+        run: bash -c "$SAME_FILES" _ packages deb-packages "$HASHES"
+      - name: install, upgrade and remove
+        run: bash packages/test-install.sh deb packages
+
+  rpm:
+    name: rpm packages (Fedora 45)
+    needs: [verify-tag, host]
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.host.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+      # The runner's own SDKs, mounted so that the first step can free their disk space
+      volumes:
+        - /usr/share/dotnet:/host-free/dotnet
+        - /usr/local/lib/android:/host-free/android
+        - /opt/ghc:/host-free/ghc
+        - /usr/local/.ghcup:/host-free/ghcup
+    timeout-minutes: 350
+    permissions: {}
+    outputs:
+      rpm-packages: ${{ steps.hashes.outputs.rpm-packages }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ needs.verify-tag.outputs.commit }}
+      CUDA_ARCHITECTURES: dist
+      PACKAGE_BUDGET_MB: "35"
+    steps:
+      - name: free disk space
+        run: |
+          # the finished job held 5.4 GB
+          bash -c "$FREE_DISK" _ 8
+      - name: git
+        run: dnf install -y -q git
+      - name: the tagged commit of the source repo
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/$SOURCE_REPO" "$COMMIT"
+          git -C src checkout -q --detach "$COMMIT"
+      - name: build dependencies and CUDA
+        run: |
+          # NVIDIA's repository, by the key pinned in the script
+          src/engine/packaging/linux/build-deps.sh fedora
+          git config --system --add safe.directory '*'
+          echo "BUILD_JOBS=$(bash src/scripts/ci/build-jobs.sh)" >> "$GITHUB_ENV"
+      - name: build the engine
+        run: |
+          src/engine/packaging/linux/ci-build-engine.sh
+          df -h /
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: host-binary
+          path: host-binary
+      - name: package and check
+        env:
+          HOST_SHA256: ${{ needs.host.outputs.sha256 }}
+        run: |
+          echo "$HOST_SHA256  host-binary/pyrovision-host" | sha256sum -c -
+          chmod +x host-binary/pyrovision-host
+          linux=src/engine/packaging/linux
+          "$linux/stage.sh" engine src/engine stage
+          "$linux/stage.sh" host host-binary/pyrovision-host stage
+          "$linux/build-rpm.sh" stage out
+          # the older pair the install test upgrades from; never released
+          "$linux/build-rpm.sh" --previous stage out/previous
+          cp "$linux/test-install.sh" out/
+          status=0
+          src/scripts/ci/check-size.sh 'rpm package' "$PACKAGE_BUDGET_MB" out/*.rpm || status=1
+          src/scripts/ci/check-licences.sh --release engine out/pyrovision-engine-[0-9]*.rpm || status=1
+          src/scripts/ci/check-licences.sh --release host out/pyrovision-[0-9]*.rpm || status=1
+          exit $status
+      - id: hashes
+        name: SHA-256 of the files, for the jobs that read them
+        run: |
+          sums=$(bash -c "$FILE_SHA256S" _ out)
+          echo "rpm-packages=$sums" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm-packages
+          path: out/
+          if-no-files-found: error
+          # read minutes later by the install test; not a release file
+          retention-days: 1
+
+  rpm-test:
+    name: rpm install, upgrade, remove in a clean Fedora 45
+    needs: [verify-tag, rpm]
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.rpm.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+    timeout-minutes: 30
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-packages
+          path: packages
+      - name: rpm-packages as its job uploaded it
+        env:
+          HASHES: ${{ needs.rpm.outputs.rpm-packages }}
+        run: bash -c "$SAME_FILES" _ packages rpm-packages "$HASHES"
+      - name: install, upgrade and remove
+        run: bash packages/test-install.sh rpm packages
 
   oidc-claims:
     # Rehearsal test 8: prints the claims Azure must match (sub, iss, aud), never the token.
@@ -352,6 +1031,121 @@ jobs:
           echo "**$verdict**" >> "$GITHUB_STEP_SUMMARY"
           [[ $verdict == FIT* ]]
 
+  metadata:
+    # A job of its own: the build jobs ran third-party code, which could have replaced the tools
+    # this check reads the packages with.
+    name: package metadata names no one
+    needs: [verify-tag, engine, deb, rpm]
+    if: >-
+      ${{ needs.verify-tag.result == 'success' && needs.verify-tag.outputs.stub == '0'
+      && needs.verify-tag.outputs.attempt == github.run_attempt
+      && needs.engine.result == 'success' && needs.deb.result == 'success' && needs.rpm.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie-20261123@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+    timeout-minutes: 15
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: tools to read the packages
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 rpm libarchive-tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-files
+          path: packages/arch
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deb-packages
+          path: packages/deb
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-packages
+          path: packages/rpm
+      - name: the packages as their jobs uploaded them
+        env:
+          ARCH: ${{ needs.engine.outputs.engine-files }}
+          DEB: ${{ needs.deb.outputs.deb-packages }}
+          RPM: ${{ needs.rpm.outputs.rpm-packages }}
+        run: |
+          bash -c "$SAME_FILES" _ packages/arch engine-files "$ARCH"
+          bash -c "$SAME_FILES" _ packages/deb deb-packages "$DEB"
+          bash -c "$SAME_FILES" _ packages/rpm rpm-packages "$RPM"
+      - name: read the metadata and the file lists
+        run: |
+          shopt -s nullglob globstar
+          arch=(packages/arch/*.pkg.tar.zst) debs=(packages/deb/**/*.deb) rpms=(packages/rpm/**/*.rpm)
+          (( ${#arch[@]} == 1 && ${#debs[@]} && ${#rpms[@]} )) \
+            || { echo "::error::packages missing: ${arch[*]} ${debs[*]} ${rpms[*]}"; exit 1; }
+          mkdir meta
+          for f in "${arch[@]}"; do
+            m=meta/${f//\//_}
+            bsdtar -tvf "$f" > "$m.files"
+            bsdtar -xOf "$f" .PKGINFO .BUILDINFO > "$m.text"
+            # not in every package
+            if bsdtar -tf "$f" .INSTALL >/dev/null 2>&1; then bsdtar -xOf "$f" .INSTALL >> "$m.text"; fi
+          done
+          for f in "${debs[@]}"; do
+            m=meta/${f//\//_}
+            dpkg-deb --contents "$f" > "$m.files"
+            dpkg-deb --control "$f" control
+            rm control/md5sums   # its paths are in the file list
+            cat control/* > "$m.text"
+            rm -r control
+            dpkg-deb --fsys-tarfile "$f" | tar -xO --wildcards './usr/share/doc/*/changelog.Debian.gz' | gzip -d >> "$m.text"
+          done
+          for f in "${rpms[@]}"; do
+            m=meta/${f//\//_}
+            rpm -qp --list --verbose "$f" > "$m.files"
+            rpm -qp --info --requires --provides --scripts --changelog "$f" > "$m.text"
+          done
+      - name: no home path, no private address, no one but the expected packager
+        run: |
+          python3 -I -B - <<'EOF'
+          import os, re, sys
+          PACKAGER = "Pyrovision Inc. <hello@pyrovision.app>"
+          ALLOWED = {PACKAGER, "Pyrovision Inc.", "pyrovision-ci", "Unknown Packager", "(none)"}
+          WHO = re.compile(r"(?:packager = |(?:Packager|Maintainer|Uploaders|Vendor|Build Host) *: | -- "
+                           r"|\* \w{3} \w{3} \d+ \d{4} )(.+?)(?:  .*)?")
+          MAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+          HOME = re.compile(r"/(?:home|Users)/[\w.-]+|[A-Za-z]:\\Users\\", re.I)
+          LAN = re.compile(r"(?<![\w.-])(?:10\.\d{1,3}|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2}(?![\w.])")
+          OWNER = re.compile(r"\S+ +(?:\d+ +)?root(?: +|/)root +\d.*")
+          bad = 0
+          def fail(f, n, why):
+              global bad
+              bad += 1
+              # the text itself stays out of this public log
+              print(f"::error::{f} line {n}: {why}")
+          for f in sorted(os.listdir("meta")):
+              named = 0
+              if HOME.search(f) or LAN.search(f):
+                  fail(f, 0, "the package's own name")
+              for n, line in enumerate(open(f"meta/{f}", encoding="utf-8", errors="replace").read().splitlines(), 1):
+                  if HOME.search(line):
+                      fail(f, n, "a home path")
+                  # "installed = ": distribution packages, whose versions can look like an address
+                  if LAN.search(line) and not line.startswith("installed = "):
+                      fail(f, n, "a private network address")
+                  if any(m != "hello@pyrovision.app" for m in MAIL.findall(line)):
+                      fail(f, n, "an unexpected mail address")
+                  if f.endswith(".files"):
+                      named += 1
+                      if not OWNER.fullmatch(line):
+                          fail(f, n, "a file not owned by root")
+                  elif m := WHO.fullmatch(line):
+                      named += 1
+                      if m.group(1).strip() not in ALLOWED:
+                          fail(f, n, "an unexpected packager, maintainer, vendor or build host")
+              if not named:
+                  fail(f, 0, "nothing to check was found")
+              print(f"{f}: {named} lines with an owner or a packager")
+          sys.exit(1 if bad else 0)
+          EOF
+
   sign-windows:
     # Signs the Windows files through Azure Artifact Signing with this job's identity (no
     # password anywhere). Skipped, and the build goes on with unsigned files in a stub round,
@@ -362,13 +1156,14 @@ jobs:
     # and GitHub's needs context holds direct needs only), passed in this attempt of the run
     # (a re-run of this job alone, or of failed jobs only, keeps the old verdict and skips
     # this job: use "Re-run all jobs"; review 7 M1), and the main ref: keep all three
-    # when the real build jobs replace stub-payload (OPEN.md 46).
+    # when a Windows build job joins stub-payload here (OPEN.md 46). Until then only a stub round
+    # has Windows files, and a real build skips this job.
     name: Windows files signed through Azure
     needs: [verify-tag, stub-payload]
     if: >-
       ${{ !cancelled() && needs.verify-tag.result == 'success'
       && needs.verify-tag.outputs.attempt == github.run_attempt
-      && needs.stub-payload.result == 'success'
+      && needs.stub-payload.result == 'success' && needs.verify-tag.outputs.windows == '1'
       && github.ref == 'refs/heads/main'
       && vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != ''
       && vars.AZURE_SIGNING_ENDPOINT != '' && vars.AZURE_SIGNING_ACCOUNT != ''
@@ -378,6 +1173,8 @@ jobs:
     environment: sign
     permissions:
       id-token: write
+    outputs:
+      win-signed: ${{ steps.hashes.outputs.win-signed }}
     env:
       JSIGN_VERSION: "7.6"
       # SHA-256 of jsign-7.6.jar from Maven Central (its SHA-1 matched Maven's .sha1, 2026-12-11)
@@ -387,6 +1184,10 @@ jobs:
         with:
           name: win-unsigned
           path: win
+      - name: win-unsigned as its job uploaded it
+        env:
+          HASHES: ${{ needs.stub-payload.outputs.win-unsigned }}
+        run: bash -c "$SAME_FILES" _ win win-unsigned "$HASHES"
       - name: jsign, pinned by hash
         run: |
           curl -fsSL --retry 5 --retry-max-time 300 -o jsign.jar "https://repo1.maven.org/maven2/net/jsign/jsign/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
@@ -410,6 +1211,11 @@ jobs:
           java -jar jsign.jar --storetype TRUSTEDSIGNING --keystore "$ENDPOINT" \
             --storepass env:AZ_TOKEN --alias "$ACCOUNT/$PROFILE" \
             --tsaurl http://timestamp.acs.microsoft.com/ --tsmode RFC3161 "${files[@]}"
+      - id: hashes
+        name: SHA-256 of the files, for the jobs that read them
+        run: |
+          sums=$(bash -c "$FILE_SHA256S" _ win)
+          echo "win-signed=$sums" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: win-signed
@@ -430,21 +1236,67 @@ jobs:
     # "release.json" accepts in a stub round only). Runs no code from the source repo:
     # apksigner and jarsigner are the runner's.
     name: Android files signed (waits for your approval)
-    needs: [verify-tag, stub-payload]
+    # every build job of the tag's platforms, not `tv` alone: no tap is asked for, and no signed
+    # APK exists, for a release whose other files did not build
+    needs: [verify-tag, stub-payload, versions, engine, tv, deb-test, rpm-test, metadata]
     if: >-
       ${{ !cancelled() && needs.verify-tag.result == 'success'
       && needs.verify-tag.outputs.attempt == github.run_attempt
-      && needs.stub-payload.result == 'success' && needs.stub-payload.outputs.apk == '1'
+      && ((needs.stub-payload.result == 'success' && needs.stub-payload.outputs.apk == '1')
+      || (needs.versions.result == 'success' && needs.tv.result == 'success'
+      && (needs.verify-tag.outputs.linux != '1' || (needs.engine.result == 'success'
+      && needs.deb-test.result == 'success' && needs.rpm-test.result == 'success'
+      && needs.metadata.result == 'success'))))
       && github.ref == 'refs/heads/main' && vars.PV_SIGN_APK == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: sign-apk
     permissions: {}
+    outputs:
+      apk-signed: ${{ steps.hashes.outputs.apk-signed }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: apk-unsigned
           path: apk
+      # a step of its own: these tools read files that third-party code made, so no key is here yet
+      - name: the files of the build job, for this app and this tag
+        env:
+          HASHES: ${{ needs.tv.outputs.apk-unsigned || needs.stub-payload.outputs.apk-unsigned }}
+          PACKAGE: ${{ needs.verify-tag.outputs.stub == '1' && 'app.pyrovision.stub' || 'ca.pyrovision.tv' }}
+          VERSION_CODE: ${{ needs.verify-tag.outputs.versionCode }}
+        run: |
+          bash -c "$SAME_FILES" _ apk apk-unsigned "$HASHES"
+          BT=$(ls -d "${ANDROID_HOME:-/nonexistent}"/build-tools/*/ 2>/dev/null | sort -V | tail -n 1)
+          [[ -n $BT ]] || { echo "::error::no Android build-tools on this runner"; exit 1; }
+          mapfile -d '' files < <(find apk -type f \( -name '*.apk' -o -name '*.aab' \) -print0)
+          (( ${#files[@]} > 0 )) || { echo "::error::no Android file to sign"; exit 1; }
+          for f in "${files[@]}"; do
+            name=${f##*/} read=$f
+            if [[ $f == *.aab ]]; then
+              # aapt2 reads no App Bundle, but it reads its base module laid out as an APK
+              read=$RUNNER_TEMP/base.apk
+              python3 -I -c '
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as aab, zipfile.ZipFile(sys.argv[2], "w") as apk:
+              apk.writestr("AndroidManifest.xml", aab.read("base/manifest/AndroidManifest.xml"))
+              apk.writestr("resources.pb", aab.read("base/resources.pb"))
+          ' "$f" "$read"
+            fi
+            badging=$("${BT}aapt2" dump badging "$read")
+            [[ $badging =~ ^package:\ name=\'([^\']*)\'\ versionCode=\'([0-9]+)\'\ versionName=\'([^\']*)\' ]] \
+              || { echo "::error::$name has no package name or versionCode"; exit 1; }
+            echo "$name: ${BASH_REMATCH[1]}, versionName ${BASH_REMATCH[3]}, versionCode ${BASH_REMATCH[2]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            [[ ${BASH_REMATCH[1]} == "$PACKAGE" ]] \
+              || { echo "::error::$name is the app ${BASH_REMATCH[1]}, not $PACKAGE"; exit 1; }
+            [[ ${BASH_REMATCH[2]} == "$VERSION_CODE" ]] \
+              || { echo "::error::versionCode ${BASH_REMATCH[2]} of $name is not the tag's $VERSION_CODE"; exit 1; }
+            (( BASH_REMATCH[2] > TV_VERSION_CODE_ABOVE )) \
+              || { echo "::error::versionCode ${BASH_REMATCH[2]} of $name is not above $TV_VERSION_CODE_ABOVE"; exit 1; }
+            # the runner's own is expected; the path itself stays out of this public log
+            homes=$(unzip -p "$f" 2>/dev/null | LC_ALL=C grep -aoE '/(home|Users)/[A-Za-z0-9._-]+' | grep -vxc /home/runner || true)
+            (( homes == 0 )) || { echo "::error::$name holds $homes home folder paths of another machine"; exit 1; }
+          done
       - name: sign every .apk with the app key and every .aab with the upload key
         env:
           APK_APP_KEYSTORE: ${{ secrets.APK_APP_KEYSTORE }}
@@ -452,6 +1304,7 @@ jobs:
           APK_UPLOAD_KEYSTORE: ${{ secrets.APK_UPLOAD_KEYSTORE }}
           APK_UPLOAD_PASSWORD: ${{ secrets.APK_UPLOAD_PASSWORD }}
           UPLOAD_ALIAS: ${{ vars.APK_UPLOAD_ALIAS || 'upload' }}
+          UPLOAD_CERT_SHA256: ${{ vars.APK_UPLOAD_CERT_SHA256 }}
         run: |
           BT=$(ls -d "${ANDROID_HOME:-/nonexistent}"/build-tools/*/ 2>/dev/null | sort -V | tail -n 1)
           [[ -n $BT ]] || { echo "::error::no Android build-tools on this runner"; exit 1; }
@@ -460,17 +1313,20 @@ jobs:
           trap 'rm -rf "$ks"' EXIT
           mapfile -d '' apks < <(find apk -type f -name '*.apk' -print0)
           mapfile -d '' aabs < <(find apk -type f -name '*.aab' -print0)
-          (( ${#apks[@]} + ${#aabs[@]} > 0 )) || { echo "::error::no Android file to sign"; exit 1; }
           if (( ${#apks[@]} > 0 )); then
             [[ -n $APK_APP_KEYSTORE && -n $APK_APP_PASSWORD ]] \
               || { echo "::error::the app key's secrets are not set in environment sign-apk"; exit 1; }
+            [[ $APK_CERT_SHA256 =~ ^[0-9a-f]{64}$ ]] \
+              || { echo "::error::APK_CERT_SHA256 is not a SHA-256: a rehearsal sets this repository variable to its test key's certificate"; exit 1; }
             base64 -d <<<"$APK_APP_KEYSTORE" > "$ks/app.p12"
             for f in "${apks[@]}"; do
               # v4 off: it writes a second file (.idsig) that no release.json kind holds
               "${BT}apksigner" sign --ks "$ks/app.p12" --ks-pass env:APK_APP_PASSWORD \
                 --v4-signing-enabled false --in "$f" --out "$f.signed"
               mv "$f.signed" "$f"
-              cert=$("${BT}apksigner" verify --print-certs "$f" | sed -n 's/.*certificate SHA-256 digest: //p' | head -n 1)
+              cert=$("${BT}apksigner" verify --print-certs "$f" | sed -n 's/.*certificate SHA-256 digest: //p' | sort -u)
+              [[ $cert == "$APK_CERT_SHA256" ]] \
+                || { echo "::error::${f##*/} is signed with certificate SHA-256 ${cert:-none}, not $APK_CERT_SHA256"; exit 1; }
               echo "signed ${f##*/} with the app key (certificate SHA-256 $cert)" | tee -a "$GITHUB_STEP_SUMMARY"
             done
           fi
@@ -480,9 +1336,23 @@ jobs:
             base64 -d <<<"$APK_UPLOAD_KEYSTORE" > "$ks/upload.p12"
             for f in "${aabs[@]}"; do
               jarsigner -keystore "$ks/upload.p12" -storepass:env APK_UPLOAD_PASSWORD "$f" "$UPLOAD_ALIAS"
-              echo "signed ${f##*/} with the upload key" | tee -a "$GITHUB_STEP_SUMMARY"
+              jarsigner -verify "$f" | grep -q '^jar verified' \
+                || { echo "::error::the signature of ${f##*/} does not verify"; exit 1; }
+              cert=$(keytool -printcert -jarfile "$f" | sed -n 's/^[[:space:]]*SHA256: //p' | tr -d : | tr A-F a-f | sort -u)
+              if [[ -z $UPLOAD_CERT_SHA256 ]]; then
+                echo "::warning::APK_UPLOAD_CERT_SHA256 is not set: compare the certificate of ${f##*/} with Play's upload certificate"
+              elif [[ $cert != "$UPLOAD_CERT_SHA256" ]]; then
+                echo "::error::${f##*/} is signed with certificate SHA-256 ${cert:-none}, not APK_UPLOAD_CERT_SHA256"
+                exit 1
+              fi
+              echo "signed ${f##*/} with the upload key (certificate SHA-256 ${cert:-none})" | tee -a "$GITHUB_STEP_SUMMARY"
             done
           fi
+      - id: hashes
+        name: SHA-256 of the files, for the jobs that read them
+        run: |
+          sums=$(bash -c "$FILE_SHA256S" _ apk)
+          echo "apk-signed=$sums" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: apk-signed
@@ -518,13 +1388,18 @@ jobs:
 
   manifest:
     name: release.json
-    needs: [verify-tag, stub-payload, sign-windows, sign-apk]
+    needs: [verify-tag, stub-payload, versions, engine, tv, deb-test, rpm-test, metadata, sign-windows, sign-apk]
     # a skipped signing job (Azure unset, PV_SIGN_APK unset) must not skip this job; a failed
     # one must stop it
     if: >-
       ${{ !cancelled() && needs.verify-tag.result == 'success'
       && needs.verify-tag.outputs.attempt == github.run_attempt
-      && needs.stub-payload.result == 'success'
+      && (needs.stub-payload.result == 'success'
+      || (needs.versions.result == 'success'
+      && (needs.verify-tag.outputs.android != '1' || needs.tv.result == 'success')
+      && (needs.verify-tag.outputs.linux != '1' || (needs.engine.result == 'success'
+      && needs.deb-test.result == 'success' && needs.rpm-test.result == 'success'
+      && needs.metadata.result == 'success'))))
       && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
       && (needs.sign-apk.result == 'success' || needs.sign-apk.result == 'skipped') }}
     runs-on: ubuntu-24.04
@@ -533,7 +1408,7 @@ jobs:
       contents: read
     env:
       SIGNED: ${{ needs.sign-windows.result == 'success' && '1' || '0' }}
-      APK: ${{ needs.stub-payload.outputs.apk == '1' && '1' || '0' }}
+      APK: ${{ (needs.stub-payload.outputs.apk == '1' || needs.tv.result == 'success') && '1' || '0' }}
       SIGNED_APK: ${{ needs.sign-apk.result == 'success' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -541,23 +1416,39 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: updates    # the published update files: last seq, root version, revoked list
+          ref: updates    # the published update files: last seq, revoked list
           path: pub
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: messages
           path: in/messages
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: needs.stub-payload.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: other-files
-          path: files
+          path: parts/stub
+      - if: needs.versions.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source-files
+          path: parts/versions
+      - if: needs.engine.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-files
+          path: parts/engine
+      - if: needs.tv.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tv-files
+          path: parts/tv
       - if: needs.sign-windows.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: win-signed
           path: win
-      - if: needs.sign-windows.result == 'skipped'
+      - if: needs.sign-windows.result == 'skipped' && needs.stub-payload.result == 'success' && needs.verify-tag.outputs.windows == '1'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: win-unsigned
@@ -567,11 +1458,36 @@ jobs:
         with:
           name: apk-signed
           path: apk
-      - if: needs.sign-apk.result == 'skipped' && needs.stub-payload.outputs.apk == '1'
+      - if: needs.sign-apk.result == 'skipped' && (needs.stub-payload.outputs.apk == '1' || needs.tv.result == 'success')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: apk-unsigned
           path: apk
+      - name: every file as its job uploaded it
+        env:
+          MESSAGES: ${{ needs.verify-tag.outputs.messages }}
+          STUB: ${{ needs.stub-payload.outputs.other-files }}
+          VERSIONS: ${{ needs.versions.outputs.source-files }}
+          ENGINE: ${{ needs.engine.outputs.engine-files }}
+          TV: ${{ needs.tv.outputs.tv-files }}
+          WIN: ${{ needs.sign-windows.result == 'success' && (needs.sign-windows.outputs.win-signed || 'no hashes') || needs.stub-payload.outputs.win-unsigned }}
+          ANDROID: ${{ needs.sign-apk.result == 'success' && (needs.sign-apk.outputs.apk-signed || 'no hashes') || needs.tv.outputs.apk-unsigned || needs.stub-payload.outputs.apk-unsigned }}
+        run: |
+          same() { [[ ! -e $1 && -z $3 ]] || bash -c "$SAME_FILES" _ "$@"; }
+          # the notes you signed, and with them the platforms
+          bash -c "$SAME_FILES" _ in/messages messages "$MESSAGES"
+          same parts/stub other-files "$STUB"
+          same parts/versions source-files "$VERSIONS"
+          same parts/engine engine-files "$ENGINE"
+          same parts/tv tv-files "$TV"
+          same win "$([[ $SIGNED == 1 ]] && echo win-signed || echo win-unsigned)" "$WIN"
+          same apk "$([[ $SIGNED_APK == 1 ]] && echo apk-signed || echo apk-unsigned)" "$ANDROID"
+          # a source bundle must not name the user who packed it
+          for f in parts/*/*source*.tar.*; do
+            tar -tvf "$f" > members.txt
+            awk '$2 !~ /^(root|0)\/(root|0)$/ { exit 1 }' members.txt \
+              || { echo "::error::${f##*/} holds files of an owner other than root"; exit 1; }
+          done
       - name: write release.json
         env:
           TAG: ${{ inputs.tag }}
@@ -579,9 +1495,12 @@ jobs:
           TREE: ${{ needs.verify-tag.outputs.tree }}
           SEQ_AFTER: ${{ inputs.seq_after }}
         run: |
-          # the Windows and Android files join the others; a name in two stops the build (review L11)
+          # The deb and rpm packages stay out: the Host's needs the engine's (= the same version),
+          # which is not a release file.
+          # one folder for all; a name in two stops the build (review L11)
           shopt -s nullglob
-          for f in win/* apk/*; do
+          mkdir files
+          for f in parts/*/* win/* apk/*; do
             [[ ! -e files/${f##*/} ]] || { echo "::error::${f##*/} comes from two jobs"; exit 1; }
             mv "$f" files/
           done
@@ -589,7 +1508,8 @@ jobs:
           if [[ $PV_STUB_PAYLOAD == 1 ]]; then
             stub=(--stub)   # the stub mark in the notes; the summary shows it
           fi
-          if [[ $SIGNED != 1 ]]; then
+          windows=(files/*.msi files/*.exe)
+          if (( ${#windows[@]} )) && [[ $SIGNED != 1 ]]; then
             [[ $PV_STUB_PAYLOAD == 1 ]] || { echo "::error::unsigned Windows files outside a stub round"; exit 1; }
             warn+=(--warn "the Windows files are NOT signed (Azure variables unset)")
           fi
@@ -601,7 +1521,7 @@ jobs:
           python3 tools/make-release-json.py build --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
             --commit "$COMMIT" --tree "$TREE" \
             --tag-object in/messages/tag-object.txt --commit-object in/messages/commit-object.txt \
-            --files files --published pub --pkg-base "$PKG_BASE" --out release/release.json \
+            --files files --published pub --roots root --pkg-base "$PKG_BASE" --out release/release.json \
             --namespace "$RELEASE_NAMESPACE" "${stub[@]}" ${SEQ_AFTER:+--seq-after "$SEQ_AFTER"}
           python3 tools/check-files.py release/release.json --files files \
             --namespace "$RELEASE_NAMESPACE" --repo "$GITHUB_REPOSITORY" --pkg-base "$PKG_BASE"

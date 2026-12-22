@@ -75,6 +75,7 @@ jobs:
       contents: read
     outputs:
       run: ${{ steps.inputs.outputs.run }}
+      roots: ${{ steps.shown.outputs.roots }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,7 +134,8 @@ jobs:
           path: in/files
           run-id: ${{ steps.inputs.outputs.run }}
           github-token: ${{ github.token }}
-      - name: your signature covers this build's release.json, and every file matches it
+      - id: shown
+        name: your signature covers this build's release.json, and every file matches it
         env:
           SIG: ${{ inputs.sig_b64 }}
           RUN: ${{ steps.inputs.outputs.run }}
@@ -143,14 +145,25 @@ jobs:
           (( $(stat -c %s release.json.sig) <= 16384 )) || { echo "::error::the signature is over 16 KiB"; exit 1; }
           # the keys as they are now on main, not at this run's commit (a re-run keeps it):
           # a key you removed stops at once (review 6 M2)
-          tools/main-signers.sh "$RUNNER_TEMP/allowed_signers"
+          tools/main-signers.sh "$RUNNER_TEMP/allowed_signers" main-root
           ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I "$RELEASE_PRINCIPAL" -n "$RELEASE_NAMESPACE" \
             -s release.json.sig < in/release/release.json
           CHANNEL=$(jq -er '.channel | select(. == "public" or . == "testers")' in/release/release.json)
           # rules, files, pins, no stub under production, above the published one (tools/check-files.py)
           python3 tools/check-files.py in/release/release.json --files in/files --published "pub/v2/$CHANNEL.json" \
             --namespace "$RELEASE_NAMESPACE" --repo "$GITHUB_REPOSITORY" --pkg-base "$PKG_BASE" --next
-          warn=(--warn "the app's own verifier (pv-release-verify) does not run here: run it on your PC (release-sign.sh, PV_RELEASE_VERIFY)")
+          # the roots from main (root/), as the publish job will place them; the keys above and
+          # root_version are the newest root's, else no Host takes this release
+          python3 tools/check-root.py main-root --namespace "$RELEASE_NAMESPACE" --published pub/v2/root \
+            --signers "$RUNNER_TEMP/allowed_signers" --manifest in/release/release.json > root.txt || { cat root.txt; exit 1; }
+          cat root.txt
+          # the job `publish` places these roots and no other
+          echo "roots=$(sha256sum main-root/* 2>/dev/null | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          roots=()
+          while read -r line; do
+            roots+=(--warn "puts a new root on branch updates and R2, for good: ${line#ok }")
+          done < <(grep '^ok root .*(new)$' root.txt || true)
+          warn=("${roots[@]}" --warn "the app's own verifier (pv-release-verify) does not run here: run it on your PC (release-sign.sh, PV_RELEASE_VERIFY)")
           python3 tools/summary.py in/release/release.json "${warn[@]}" --run "$RUN" --run-date "$RUN_DATE" \
             >> "$GITHUB_STEP_SUMMARY"
 
@@ -219,6 +232,7 @@ jobs:
         name: check again, here
         env:
           SIG: ${{ inputs.sig_b64 }}
+          SHOWN: ${{ needs.check.outputs.roots }}
         run: |
           # the environment allows main only; this repeats it in the file (defence in depth). A
           # step, not a job condition, so the environment's own rule is what a test sees first.
@@ -226,8 +240,10 @@ jobs:
           (( ${#SIG} <= 22000 )) && [[ $SIG =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || exit 1
           printf %s "$SIG" | base64 -d > release.json.sig
           # main's list as it is now, not this run's checkout (a re-run of this job alone keeps
-          # the run's commit); the release page attaches this copy
-          tools/main-signers.sh allowed_signers
+          # the run's commit); the release page attaches this copy. root/ from the same commit
+          tools/main-signers.sh allowed_signers main-root
+          [[ $(sha256sum main-root/* 2>/dev/null | sha256sum | cut -d' ' -f1) == "$SHOWN" ]] \
+            || { echo "::error::root/ on main is not what the page you approved showed: start publish again"; exit 1; }
           ssh-keygen -Y verify -f allowed_signers -I "$RELEASE_PRINCIPAL" -n "$RELEASE_NAMESPACE" \
             -s release.json.sig < in/release/release.json
           CHANNEL=$(jq -er '.channel | select(. == "public" or . == "testers")' in/release/release.json)
@@ -249,6 +265,26 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         # a conflict with what R2 serves stops here, before the first write (review 3, M3)
         run: tools/r2-upload.sh precheck in/release/release.json release.json.sig in/files
+      # The root goes out before the first manifest that names it (release-json.md 3.3): R2, then
+      # branch updates in a commit of its own. The bot can't put it there by hand: this job is
+      # the only writer of `updates`. A later publish finds it there and changes nothing.
+      - id: root
+        name: the roots from main are the Host's own root 1 and signed ones after it
+        run: |
+          python3 tools/check-root.py main-root --namespace "$RELEASE_NAMESPACE" --published pub/v2/root \
+            --signers allowed_signers --manifest in/release/release.json > root.txt || { cat root.txt; exit 1; }
+          cat root.txt
+          echo "last=$(grep -c '^ok root ' root.txt || true)" >> "$GITHUB_OUTPUT"
+      - name: R2, the roots in order (write-once)
+        if: vars.R2_BUCKET != '' && steps.root.outputs.last != '0'
+        env:
+          LAST: ${{ steps.root.outputs.last }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: for (( n = 1; n <= LAST; n++ )); do tools/r2-upload.sh root "main-root/$n.json" "main-root/$n.json.sig" -; done
+      - name: the roots on branch updates (a commit for each new one)
+        if: steps.root.outputs.last != '0'
+        run: tools/commit-root.sh pub main-root
       - name: R2, the files (write-once)
         if: vars.R2_BUCKET != ''
         env:
@@ -325,7 +361,12 @@ jobs:
           tools/main-signers.sh allowed_signers
           ssh-keygen -Y verify -f allowed_signers -I "$RELEASE_PRINCIPAL" -n "$RELEASE_NAMESPACE" -s "$j.sig" < "$j"
           python3 tools/check-files.py "$j" --namespace "$RELEASE_NAMESPACE" --repo "$GITHUB_REPOSITORY" --pkg-base "$PKG_BASE"
+          python3 tools/check-root.py pub/v2/root --namespace "$RELEASE_NAMESPACE" > root.txt || { cat root.txt; exit 1; }
+          cat root.txt
           warn=(--warn "finish R2 only: copies this published file from branch updates to R2; nothing is built or added")
+          while read -r line; do
+            warn+=(--warn "writes this root to R2 if it is not there yet: ${line#ok }")
+          done < <(grep '^ok root ' root.txt || true)
           python3 tools/summary.py "$j" "${warn[@]}" >> "$GITHUB_STEP_SUMMARY"
           echo "sha256=$(sha256sum "$j" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
@@ -368,5 +409,9 @@ jobs:
           ssh-keygen -Y verify -f allowed_signers -I "$RELEASE_PRINCIPAL" -n "$RELEASE_NAMESPACE" -s "$j.sig" < "$j"
           python3 tools/check-files.py "$j" --namespace "$RELEASE_NAMESPACE" --repo "$GITHUB_REPOSITORY" --pkg-base "$PKG_BASE"
           # R2's own copy must be older or the same: check-files --published inside, as in publish
+          python3 tools/check-root.py pub/v2/root --namespace "$RELEASE_NAMESPACE" > root.txt || { cat root.txt; exit 1; }
+          cat root.txt
+          last=$(grep -c '^ok root ' root.txt || true)
+          for (( n = 1; n <= last; n++ )); do tools/r2-upload.sh root "pub/v2/root/$n.json" "pub/v2/root/$n.json.sig" -; done
           tools/r2-upload.sh finish "$j" "$j.sig" -
           echo "finished R2 for $CHANNEL: $(jq -r .version "$j"), release.json sha256 $(sha256sum "$j" | cut -c1-12)" >> "$GITHUB_STEP_SUMMARY"

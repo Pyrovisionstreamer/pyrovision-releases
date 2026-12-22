@@ -12,9 +12,11 @@ therefore gives a company-signed installer, kept as a run artifact for up to 3 d
 check passes only a tag above the published version and signed in the last 7 days. The Android
 files are signed after a separate approval (environment `sign-apk`).
 
-**State: set up, no release yet.** The build jobs for the real apps are not written, so a
-production build stops with an error. A repository variable, `PV_STUB_PAYLOAD`, makes a stub
-build for rehearsals; every step refuses a stub under the production namespace.
+**State.** `build.yml` builds the Arch package, the TV app and their source files. It also builds
+and tests deb and rpm packages, which aren't released. It has no Windows build job yet: a real
+build stops when the tag names `windows`, and what this file says about the Windows installer
+holds only in rehearsals until that job exists. A repository variable, `PV_STUB_PAYLOAD`, makes
+a stub build for rehearsals; every step refuses a stub under the production namespace.
 
 `OPEN.md` and `REHEARSAL.md`, cited below and in comments, are the maintainer's working notes and
 aren't published here. "You" is the maintainer.
@@ -23,16 +25,17 @@ aren't published here. "You" is the maintainer.
 
 | Path | What it does |
 |---|---|
-| `.github/workflows/build.yml` | started with a tag: checks your tag signature, builds (stub for now), signs Windows files through Azure (skipped while unset) and, after your tap, the Android files (environment `sign-apk`), writes `release.json` |
+| `.github/workflows/build.yml` | started with a tag: checks your tag signature, builds the Linux and TV files (a stub in a rehearsal), signs Windows files through Azure (rehearsals only for now; skipped while unset) and, after your tap, the Android files (environment `sign-apk`), writes `release.json` |
 | `.github/workflows/publish.yml` | started with the build's run number and your signature: checks both, waits for your approval in environment `publish`, then R2, the release page, branch `updates`; or, with `finish_r2`, copies a release already on branch `updates` to R2 ("Time limits") |
 | `.github/workflows/daily.yml` | once a day: re-checks the published update files, the release pages, and that the source repo lists no release |
-| `tools/release-verify-tag.py` | unchanged copy of the product repo's `scripts/release-verify-tag.py` at main `898c510e` (blob `c5601495`, last changed in `d0e03163`) |
+| `tools/release-verify-tag.py` | unchanged copy of the product repo's `scripts/release-verify-tag.py` at `868e30d0` (blob `ebbd1ca3`) |
 | `tools/releasejson.py` | the design's byte and field rules for `release.json` (sections 1 and 6), shared by the next three |
 | `tools/make-release-json.py` | writes `release.json`; where each field comes from is in its header. `check-fresh`: the tag check's "above what is published, signed in the last 7 days" |
-| `tools/main-signers.sh` | fetches `allowed_signers` from `main` as it is now, for the tag check and publish (a re-run keeps its run's commit, whose copy may still list a retired key; OPEN.md 48) |
+| `tools/main-signers.sh` | fetches `allowed_signers` (and, for publish, `root/`) from `main` as it is now, for the tag check and publish (a re-run keeps its run's commit, whose copy may still list a retired key; OPEN.md 48) |
 | `tools/check-files.py` | each file's name, size and SHA-256 against `release.json`; its place after the published one; the app's link pins; no stub in production; above the published seq, by at most 1000 (publish only; "The seq rule") |
 | `tools/summary.py` | the approval summary (version, channel, source commit, build run, files, every download address, first 12 characters of the SHA-256) and the release page's notes |
 | `tools/r2-upload.sh`, `tools/github-release.sh`, `tools/commit-updates.sh` | the three publish steps; each checks what is already there first |
+| `root/`, `tools/check-root.py`, `tools/commit-root.sh` | the update client's roots 1, 2, ... with their signatures, the check that root 1 is the one the Host has built in and each later one is signed by the keys of the root before it, that `allowed_signers` holds the newest root's release keys and `release.json` names that root, and the step that puts them on branch `updates` before the release |
 | `local/release-cut.sh`, `local/release-sign.sh` | your two commands on your PC (tag and push; sign `release.json`) |
 | `allowed_signers.template` | copy to `allowed_signers` and add your keys |
 | `tests/` | `python3 -m unittest discover -s tests` (git, ssh-keygen, jq, bash; PyYAML for the workflow rules). The `release-sign.sh` tests give the script a pseudo-terminal of their own (Linux), so the suite runs without one |
@@ -45,7 +48,9 @@ aren't published here. "You" is the maintainer.
    for good: `Pyrovision` and `release@pyrovision.app` (your decision of 2026-12-11; that
    address must exist or forward before the first public tag: people may write to it). The
    script takes only a plain name and a `release@`, `noreply@` or `no-reply@` address, and shows
-   them before the PIN.
+   them before the PIN. The last line of `notes.txt` names what the release is for, for
+   example `Platforms: linux, android` (the order is windows, linux, android). A release must
+   have every file of each platform named there and none of another.
 2. Agent: starts `build.yml` with `v0.3.0`, within 7 days of your tag; it runs to the end with
    no step of yours (the Windows files are code-signed through Azure on the way), except when
    the release carries an APK: then you approve the job "Android files signed" on the phone
@@ -216,7 +221,7 @@ tags that GitHub enforces on every push.
       "Allow write access" on. A new organisation has deploy keys off: organisation Settings >
       Member privileges > Deploy keys > Enabled. (Fallback if GitHub refuses the keys:
       REHEARSAL.md test 1.)
-- [ ] The tagged commit holds `VERSION` (and `engine/UPSTREAM` with `release=NN` for a drop):
+- [ ] The tagged commit holds `VERSION` (and, for a drop, `engine/UPSTREAM` with the engine's `release=`):
       `tools/release-verify-tag.py` reads them.
 
 ### Releases repo (`pyrovision-releases`)
@@ -281,7 +286,9 @@ tags that GitHub enforces on every push.
   | `PV_SHOW_OIDC_CLAIMS` | `1` only for REHEARSAL.md tests 10, 10c, 8, 13 and 25 (each says when to add and delete it) |
   | `PV_PROBE_PUBLISH_ENV` | `1` only for REHEARSAL.md tests 10b and 25 (each says when to add and delete it) |
   | `PV_SIGN_APK` | `1`: the Android files are signed in `sign-apk` (your tap). Unset: they are not; a stub round goes on with a warning, a real build stops |
+  | `APK_CERT_SHA256` | a rehearsal only: the SHA-256 of its test app key's certificate (REHEARSAL.md S16). The production namespace ignores it and takes the value in build.yml |
   | `APK_UPLOAD_ALIAS` | the upload key's alias in its keystore; unset: `upload` |
+  | `APK_UPLOAD_CERT_SHA256` | the SHA-256 of the upload key's certificate, 64 lower-case hex digits: `sign-apk` stops on an App Bundle signed with another key. Unset: a warning, and the job page shows the certificate |
   | `PV_PROBE_SIGN_APK_ENV` | `1` only for REHEARSAL.md tests 10, 10c and 25, then delete it |
 - [ ] `allowed_signers` made from `allowed_signers.template`.
 - [ ] Azure: a federated credential on the Entra app with the subject that test 8 printed,
@@ -297,6 +304,17 @@ tags that GitHub enforces on every push.
       change). Neither has "Deployments", so neither can approve a publish. The first one can
       still switch `daily.yml` off and delete run logs: the daily check is no control against
       the bot.
+
+## Changing a release key
+
+1. Make the next root without the old key, and sign it (OPEN.md 14).
+2. In one commit on `main`, add `root/N.json` and `root/N.json.sig`, and set `allowed_signers` to
+   that root's release keys. The build and publish stop while the two differ. A build made before
+   this commit can't be published: start a new one.
+3. Update your releases checkout and `~/.config/pyrovision/allowed_signers`.
+4. Release on both channels, one straight after the other. The first release puts the new root
+   out, and Hosts then ignore a manifest signed by the old key. While a channel's last release
+   is signed by the old key, the daily check is red and `finish_r2` refuses that channel.
 
 ## Changing a workflow
 

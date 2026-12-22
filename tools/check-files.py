@@ -14,7 +14,8 @@
     the same shape with --repo and --pkg-base), and no STUB PAYLOAD under production;
   - with --next (publish only; needs --published): above the published release, by at most
     MAX_SEQ_GAP seq (a gap is a seq signed and never published: the seq rule)
-    (releasejson.check_next: a higher seq, a later date, at most 72 hours old, one Windows msi).
+    (releasejson.check_next: a higher seq, a later date, at most 72 hours old, and the complete set
+    of files of every platform the notes name).
     The very same bytes as the published file pass (a re-run after a partial publish).
 Prints one line per result; exit 0 when all hold, 1 otherwise. Standard library only.
 """

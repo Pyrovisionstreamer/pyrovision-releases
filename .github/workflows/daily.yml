@@ -90,6 +90,16 @@ jobs:
               fi
             fi
           done
+          # publish places the roots before the first manifest that needs them (design 3.3)
+          if [[ -f pub/v2/testers.json || -f pub/v2/public.json || -d pub/v2/root ]]; then
+            python3 tools/check-root.py pub/v2/root --namespace "$RELEASE_NAMESPACE" \
+              || bad "the roots on branch updates are missing or not right (line above)"
+          fi
+          for f in pub/v2/root/*; do
+            [[ $CHECK_R2 == 1 && -f $f ]] || continue
+            on_r2 "root/${f##*/}" "$f" r2-root \
+              || bad "R2's root/${f##*/} is not right (line above). Missing: finish_r2 puts it back. Differs: do not publish, compare the two"
+          done
           K=$(find pub/v2/root -maxdepth 1 -name '*.json' -printf '%f\n' 2>/dev/null \
                 | sed -n 's/^\([1-9][0-9]*\)\.json$/\1/p' | sort -n | tail -n 1)
           next=$(( ${K:-0} + 1 ))

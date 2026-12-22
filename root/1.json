@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "type": "pyrovision-root",
+  "version": 1,
+  "date": "2026-12-21T21:49:12Z",
+  "release_keys": [
+    {
+      "id": "Y1",
+      "key": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFy84YaKoZqluWde9xD9kkNHJcNwIF+vVbRfK0lisATqAAAADnNzaDpweXJvdmlzaW9u"
+    },
+    {
+      "id": "Y2",
+      "key": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIOWw6o86syw6rJiDH+aqyb+/rH4Vwe9pW1n1f3o8ASPiAAAADnNzaDpweXJvdmlzaW9u"
+    }
+  ],
+  "root_keys": [
+    {
+      "id": "R3",
+      "role": "cold",
+      "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIECWj+6/njeoWyzPZwA7KWd2daE45Hgb8hg1/YK9XwIo"
+    },
+    {
+      "id": "Y1-root",
+      "role": "hardware",
+      "key": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIHpOQwnogJDaLwsXd3MTgh+F4Or++78fLh815dDud6wmAAAAE3NzaDpweXJvdmlzaW9uLXJvb3Q="
+    },
+    {
+      "id": "Y2-root",
+      "role": "hardware",
+      "key": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIITFTJWyXRUXfhE2RlQBjHVsfk66IxiVT1Xf89N/pnH0AAAAE3NzaDpweXJvdmlzaW9uLXJvb3Q="
+    }
+  ],
+  "release_threshold": 1,
+  "root_rule": "cold+1hardware"
+}

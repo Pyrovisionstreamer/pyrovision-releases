@@ -1,0 +1,9 @@
+#!/bin/bash
+# Stand-in for the Android SDK's aapt2, for the tests only: "dump badging F" prints the package
+# line as aapt2 does. versionCode and package: F's own "versionCode=N" and "package=NAME" if it
+# has them, else 199 and the stub's.
+set -euo pipefail
+[[ $1 == dump && $2 == badging ]] || { echo "fake aapt2: $*" >&2; exit 2; }
+code=$(grep -ao "versionCode=[0-9]*" "$3" | head -n 1 | cut -d= -f2) || true
+package=$(grep -ao "package=[a-z.]*" "$3" | head -n 1 | cut -d= -f2) || true
+echo "package: name='${package:-app.pyrovision.stub}' versionCode='${code:-199}' versionName='0.0.1' platformBuildVersionName='17'"

@@ -5,13 +5,17 @@
         Print the tag's meaning as key=value lines (for $GITHUB_OUTPUT); exit 1 if it is not a
         release tag by the design's rules.
 
+    make-release-json.py platforms TAG --tag-object FILE
+        Print the platforms the tag's message names as key=value lines (for $GITHUB_OUTPUT):
+        platforms=linux android, windows=0, linux=1, android=1. The build jobs run by these.
+
     make-release-json.py check-snapshot TAG --repo DIR --commit SHA --notes FILE
         --allowed-signers FILE --signing-pub FILE
         release-cut.sh's checks before the key is touched (check_snapshot below).
 
     make-release-json.py build --tag TAG --repo OWNER/NAME --commit SHA --tree SHA
-        --tag-object FILE --commit-object FILE --files DIR --published DIR --out FILE
-        --namespace NS [--date YYYY-MM-DDTHH:MM:SSZ] [--pkg-base URL] [--stub] [--seq-after N]
+        --tag-object FILE --commit-object FILE --files DIR --published DIR --roots DIR
+        --out FILE --namespace NS [--date YYYY-MM-DDTHH:MM:SSZ] [--pkg-base URL] [--stub] [--seq-after N]
 
     make-release-json.py check-fresh TAG --tag-object FILE --published DIR [--seq-after N]
         The build's gate before any signing job (check_fresh below): the tag is above what is
@@ -23,12 +27,15 @@
 
 Where each field comes from (plan section 4.5):
   version, versionCode, channel, kind   the tag name
-  seq, root_version, revoked            DIR/v2 of the published `updates` branch (--published):
+  seq, revoked                          DIR/v2 of the published `updates` branch (--published):
                                         last seq of the channel plus one (1 when the channel has
                                         none), or --seq-after plus one when that is higher (a
                                         seq signed and never published is skipped: README, "The
-                                        seq rule"); revoked carried forward, root_version the
-                                        highest root/N.json there (1 when there is none yet)
+                                        seq rule"); revoked carried forward
+  root_version                          the newest root in --roots (root/ on main), checked by
+                                        check-root.py: publish puts a new root on `updates` just
+                                        before the first release that names it. 1 when the
+                                        namespace has no root (a rehearsal)
   date                                  the build's clock (or --date)
   source.gitea_commit                   the snapshot commit's message ("snapshot of <40 hex>")
   source.export_tree                    the tagged commit's tree (--tree)
@@ -82,6 +89,8 @@ def file_table(t):
         (rf"pyrovision-tv-{v}\.apk", "apk", "android", both),
         (rf"pyrovision-tv-{v}\.aab", "aab", "android", both),
         (rf"pyrovision-source-{v}\.tar\.gz", "source-bundle", "any", both),
+        (rf"pyrovision-engine-source-{v}\.tar\.zst", "engine-source", "any", both),
+        (rf"pyrovision-tv-source-{v}\.tar\.zst", "tv-source", "any", both),
         (r"Pyrovision-Host-LICENSE\.txt", "host-licence", "any", both),
     ]
 
@@ -96,7 +105,7 @@ def describe(name, t, owner, repo, pkg_base):
             raise rj.Bad(f"{name}: a {kind} file is not released on a {t['kind']} yet")
         if platform is None:
             platform = f"fedora-{m.group(1)}-x86_64"
-        if kind == "source-bundle":
+        if kind in ("source-bundle", "engine-source", "tv-source"):
             urls = [f"{pkg_base}/source/{name}"]
         else:
             urls = [f"{pkg_base}/releases/{t['version']}/{name}"]
@@ -140,7 +149,7 @@ def gitea_commit_of(commit_text):
 
 
 def published(pub_dir):
-    """({channel: manifest}, newest root version or None) from DIR/v2 of the updates branch."""
+    """{channel: manifest} from DIR/v2 of the updates branch."""
     v2 = os.path.join(pub_dir, "v2")
     out = {}
     for ch in ("testers", "public"):
@@ -150,11 +159,7 @@ def published(pub_dir):
             if m["channel"] != ch:
                 raise rj.Bad(f"{p} says channel {m['channel']}")
             out[ch] = m
-    roots = []
-    rdir = os.path.join(v2, "root")
-    if os.path.isdir(rdir):
-        roots = [int(n[:-5]) for n in os.listdir(rdir) if re.fullmatch(r"[1-9][0-9]*\.json", n)]
-    return out, (max(roots) if roots else None)
+    return out
 
 
 def above_published(t, pub, seq_after=None):
@@ -205,7 +210,7 @@ def check_fresh(tag, tag_text, pub, now, seq_after=None):
 def build(tag, owner, repo, date, gitea_commit, export_tree, notes, files, pub, root,
           pkg_base=PKG_BASE, stub=False, namespace=None, seq_after=None):
     """release.json bytes. files: [(name, size, sha256)]. pub: {channel: published manifest}.
-    root: the newest published root version, or None. seq_after: build.yml's input (the seq
+    root: the newest root's number, or None. seq_after: build.yml's input (the seq
     rule): seq = 1 + the higher of it and the published seq, at most MAX_SEQ_GAP above that."""
     t = rj.parse_tag(tag)
     if stub:
@@ -245,6 +250,7 @@ def build(tag, owner, repo, date, gitea_commit, export_tree, notes, files, pub, 
         "files": entries,
     }
     data = rj.dumps(m)
+    rj.check_platforms(m)
     if namespace is not None:
         rj.check_pins(m, rj.pins_for(namespace, f"{owner}/{repo}", pkg_base))
     return data
@@ -260,15 +266,20 @@ def scan(files_dir):
     return out
 
 
-def _verifier():
-    """The unchanged copy of the product repo's tag checker, as a module: check-snapshot uses
-    its own rules, so a commit that passes here passes there."""
+def _tool(name):
+    """The tool NAME of this folder, as a module."""
     import importlib.util
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "release-verify-tag.py")
-    spec = importlib.util.spec_from_file_location("release_verify_tag", path)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    spec = importlib.util.spec_from_file_location(name[:-3].replace("-", "_"), path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _verifier():
+    """The unchanged copy of the product repo's tag checker: check-snapshot uses its own rules,
+    so a commit that passes here passes there."""
+    return _tool("release-verify-tag.py")
 
 
 def regular_files(tag, repo, commit):
@@ -279,8 +290,8 @@ def regular_files(tag, repo, commit):
     submodule is not in the tree at all and fails here too. Returns the paths checked."""
     v = _verifier()
     try:
-        _, _, engine = v.parse_name(tag)
-        paths = ["VERSION"] + (["engine/UPSTREAM"] if engine is not None else [])
+        kind, _, _ = v.parse_name(tag)
+        paths = ["VERSION"] + (["engine/UPSTREAM"] if kind == "drop" else [])
         lines = [v.git_out(repo, "ls-tree", "--full-tree", commit, "--", p).rstrip("\n") for p in paths]
     except v.Fail as e:
         raise rj.Bad(str(e))
@@ -305,7 +316,7 @@ def check_snapshot(tag, repo, commit, notes_path, signers, signing_pub):
     t = rj.parse_tag(tag)
     v = _verifier()
     try:
-        _, version, engine = v.parse_name(tag)
+        kind, version, _ = v.parse_name(tag)
         v.signer_lines(signers)
         if not rj.HEX40_64.fullmatch(commit):
             raise v.Fail(f"{commit!r} is not a full commit id")
@@ -313,13 +324,8 @@ def check_snapshot(tag, repo, commit, notes_path, signers, signing_pub):
         have = v.file_at(repo, commit, "VERSION").strip()
         if have != version:
             raise v.Fail(f"{tag} names {version}, but VERSION at {commit[:12]} is {have}")
-        if engine is not None:
-            up = v.file_at(repo, commit, "engine/UPSTREAM")
-            m = re.search(r"^release=(\S+)$", up, re.M)
-            release = m.group(1).strip("\"'") if m else None
-            if release != engine:
-                raise v.Fail(f"{tag} names engine release {engine}, but engine/UPSTREAM at "
-                             f"{commit[:12]} says {release}")
+        if kind == "drop":
+            v.engine_release(repo, commit)
     except v.Fail as e:
         raise rj.Bad(str(e))
     regular_files(tag, repo, commit)
@@ -337,6 +343,7 @@ def check_snapshot(tag, repo, commit, notes_path, signers, signing_pub):
     if not notes:
         raise rj.Bad(f"the notes file {notes_path} is empty")
     rj.check_notes(notes)
+    rj.platforms_of(notes)
     with open(signing_pub) as f:
         pub = f.read().split()
     if len(pub) < 2:
@@ -359,6 +366,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check-tag")
     c.add_argument("tag")
+    p = sub.add_parser("platforms")
+    p.add_argument("tag")
+    p.add_argument("--tag-object", required=True, metavar="FILE")
     s = sub.add_parser("check-snapshot")
     s.add_argument("tag")
     s.add_argument("--repo", required=True, metavar="DIR")
@@ -375,6 +385,7 @@ def main(argv=None):
     b.add_argument("--commit-object", required=True, metavar="FILE")
     b.add_argument("--files", required=True, metavar="DIR")
     b.add_argument("--published", required=True, metavar="DIR")
+    b.add_argument("--roots", required=True, metavar="DIR", help="root/ on main")
     b.add_argument("--out", required=True, metavar="FILE")
     b.add_argument("--date")
     b.add_argument("--pkg-base", default=PKG_BASE)
@@ -398,10 +409,20 @@ def main(argv=None):
             for k, v in rj.parse_tag(a.tag).items():
                 print(f"{k}={v}")
             return 0
+        if a.cmd == "platforms":
+            with open(a.tag_object, encoding="utf-8") as f:
+                tag_text = f.read()
+            if header(tag_text, "tag") != a.tag:
+                raise rj.Bad(f"the tag object is not the tag object of {a.tag}")
+            named = rj.platforms_of(message_of(tag_text))
+            print(f"platforms={' '.join(named)}")
+            for k in rj.PLATFORMS:
+                print(f"{k}={int(k in named)}")
+            return 0
         if a.cmd == "check-fresh":
             with open(a.tag_object, encoding="utf-8") as f:
                 tag_text = f.read()
-            pub, _ = published(a.published)
+            pub = published(a.published)
             now = a.now if a.now is not None else int(datetime.datetime.now(datetime.timezone.utc).timestamp())
             age = check_fresh(a.tag, tag_text, pub, now, a.seq_after)
             shown = ", ".join(f"{m['version']} on {ch}" for ch, m in sorted(pub.items())) or "nothing yet"
@@ -435,10 +456,10 @@ def main(argv=None):
             raise rj.Bad("--commit-object's tree is not --tree")
         notes = message_of(tag_text).rstrip()
         date = a.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        pub, root = published(a.published)
+        pub = published(a.published)
+        root = _tool("check-root.py").check(a.roots, a.namespace, os.path.join(a.published, "v2", "root")) or None
         if root is None:
-            print("make-release-json: no root/N.json on the updates branch: root_version 1 "
-                  "(fine for the stub round only)", file=sys.stderr)
+            print("make-release-json: no root for this namespace: root_version 1 (a rehearsal)", file=sys.stderr)
         data = build(a.tag, owner, repo, date, gitea_commit_of(commit_text), a.tree, notes,
                      scan(a.files), pub, root, a.pkg_base, a.stub, a.namespace, a.seq_after)
     except (rj.Bad, OSError, UnicodeDecodeError) as e:

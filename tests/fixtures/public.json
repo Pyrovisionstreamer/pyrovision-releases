@@ -13,10 +13,10 @@
     "export_tree": "fc01489d8afd08431c7245b4216ea9d01856c3b9",
     "export_sha256": "db7554ebc29aaffb591b3c7c4263b622001b64fc6f0c12b6facd5fdc5f482d87"
   },
-  "notes": "Pyrovision 0.2.5.",
-  "page_url": "https://github.com/Pyrovisionstreamer/pyrovision/releases/tag/v0.2.5",
+  "notes": "Pyrovision 0.2.5.\n\nPlatforms: windows, linux, android",
+  "page_url": "https://github.com/Pyrovisionstreamer/pyrovision-releases/releases/tag/v0.2.5",
   "targets": {
-    "github_repo": "pyrovision",
+    "github_repo": "pyrovision-releases",
     "play_track": "internal",
     "store": true,
     "linux_repo": "stable",
@@ -33,7 +33,7 @@
       "platform": "windows-x64",
       "urls": [
         "https://pkg.pyrovision.app/releases/0.2.5/Pyrovision-Host-0.2.5-x64.msi",
-        "https://github.com/Pyrovisionstreamer/pyrovision/releases/download/v0.2.5/Pyrovision-Host-0.2.5-x64.msi"
+        "https://github.com/Pyrovisionstreamer/pyrovision-releases/releases/download/v0.2.5/Pyrovision-Host-0.2.5-x64.msi"
       ]
     },
     {
@@ -44,6 +44,16 @@
       "platform": "windows-x64",
       "urls": [
         "https://pkg.pyrovision.app/releases/0.2.5/Pyrovision-Host-0.2.5-x64-store.msi"
+      ]
+    },
+    {
+      "name": "Pyrovision-Host-0.2.5-x64-setup.exe",
+      "size": 71234567,
+      "sha256": "b292ed0cffc859e45affd66ebf4223c47d3fb987cebe64f69c26d294742587aa",
+      "kind": "setup-exe",
+      "platform": "windows-x64",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5/Pyrovision-Host-0.2.5-x64-setup.exe"
       ]
     },
     {
@@ -84,6 +94,26 @@
       "platform": "any",
       "urls": [
         "https://pkg.pyrovision.app/source/pyrovision-source-0.2.5.tar.gz"
+      ]
+    },
+    {
+      "name": "pyrovision-engine-source-0.2.5.tar.zst",
+      "size": 61234567,
+      "sha256": "76afc318eb000b9c522fd8bcfd32626ec77d5b1674ef098f21c8ebe91b94f852",
+      "kind": "engine-source",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/source/pyrovision-engine-source-0.2.5.tar.zst"
+      ]
+    },
+    {
+      "name": "pyrovision-tv-source-0.2.5.tar.zst",
+      "size": 4123456,
+      "sha256": "a8888462306d79e03722e0adca23a5095e602568258e929d85a94ba645282525",
+      "kind": "tv-source",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/source/pyrovision-tv-source-0.2.5.tar.zst"
       ]
     },
     {

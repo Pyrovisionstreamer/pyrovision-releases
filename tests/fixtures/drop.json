@@ -13,10 +13,10 @@
     "export_tree": "80655da8d80aaaf92ce5357e7828dc09adb00993",
     "export_sha256": "7bb6ed0ba9f50733822ddff4d668d319bb73dead82948b449256ba85dc1d3d6f"
   },
-  "notes": "Host M: new update check. Rumble over the stream.",
-  "page_url": "https://github.com/Pyrovisionstreamer/pyrovision-testers/releases/tag/drop-0.2.5-e01",
+  "notes": "Host M: new update check. Rumble over the stream.\n\nPlatforms: windows, linux, android",
+  "page_url": "https://github.com/Pyrovisionstreamer/pyrovision-releases/releases/tag/drop-0.2.5-e01",
   "targets": {
-    "github_repo": "pyrovision-testers",
+    "github_repo": "pyrovision-releases",
     "play_track": "internal",
     "store": false,
     "linux_repo": "testing",
@@ -33,6 +33,16 @@
       "platform": "windows-x64",
       "urls": [
         "https://pkg.pyrovision.app/releases/0.2.5-e01/Pyrovision-Host-0.2.5-e01-x64.msi"
+      ]
+    },
+    {
+      "name": "Pyrovision-Host-0.2.5-e01-x64-setup.exe",
+      "size": 71234567,
+      "sha256": "d08a9f93b9fca9539692701e8177e27c77747f5bdeb049fbac7ad322b87f14ee",
+      "kind": "setup-exe",
+      "platform": "windows-x64",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5-e01/Pyrovision-Host-0.2.5-e01-x64-setup.exe"
       ]
     },
     {
@@ -73,6 +83,26 @@
       "platform": "any",
       "urls": [
         "https://pkg.pyrovision.app/source/pyrovision-source-0.2.5-e01.tar.gz"
+      ]
+    },
+    {
+      "name": "pyrovision-engine-source-0.2.5-e01.tar.zst",
+      "size": 61234567,
+      "sha256": "8824d82e44d48fd443f20347383708cd05144ea71232440b725f5deed3c8de22",
+      "kind": "engine-source",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/source/pyrovision-engine-source-0.2.5-e01.tar.zst"
+      ]
+    },
+    {
+      "name": "pyrovision-tv-source-0.2.5-e01.tar.zst",
+      "size": 4123456,
+      "sha256": "df9ffa2dbabc5e034c99d73adfb769cd320da9ab7d1fa41857ca771d4ceffebb",
+      "kind": "tv-source",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/source/pyrovision-tv-source-0.2.5-e01.tar.zst"
       ]
     }
   ]

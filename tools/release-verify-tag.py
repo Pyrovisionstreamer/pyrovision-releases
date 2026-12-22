@@ -4,19 +4,21 @@
     scripts/release-verify-tag.py TAG --allowed-signers FILE --kind public|drop|any [--repo DIR]
 
 Exit 0 only when all of these hold:
-  - the name is a release tag: vX.Y.Z (public) or drop-X.Y.Z-eNN (tester drop, NN the engine
-    release), and of the --kind asked for (--kind is required: the public route passes public,
+  - the name is a release tag of the requested --kind: vX.Y.Z (public) or drop-X.Y.Z-eNN
+    (tester drop, NN its number, 01 to 98); --kind is required (the public route passes public,
     the tester route drop; any is for tests);
-  - refs/tags/TAG is an annotated tag of a commit, and the tag object names TAG itself (a signed
+  - refs/tags/TAG is an annotated tag of a commit whose tag object names TAG itself (a signed
     tag pushed under another name is refused);
-  - it carries one SSH signature, at the end, and `git verify-tag` accepts it with
-    gpg.ssh.allowedSignersFile=FILE (git fails a key that isn't in that file: git-config(1),
-    gpg.ssh.allowedSignersFile). OpenPGP signatures are refused: the pipeline trusts that file only;
-  - VERSION at the tagged commit is X.Y.Z, and for a drop engine/UPSTREAM's release= is NN.
-It prints the commit and the signer's principal. Exit 1 on a failed check, 2 on bad usage.
+  - it carries one SSH signature, at the end, that `git verify-tag` accepts with
+    gpg.ssh.allowedSignersFile=FILE (git fails a key not in that file: git-config(1)).
+    OpenPGP signatures are refused: the pipeline trusts that file only;
+  - VERSION at the tagged commit is X.Y.Z, and for a drop engine/UPSTREAM names an engine
+    release (a whole number; NN is a counter and is not compared with it).
+Prints the commit, the signer's principal and a drop's engine release. Exit 1 on a failed
+check, 2 on bad usage.
 
-Standard library only, and it imports nothing from this repository: the release-pipeline repo keeps
-its own reviewed copy and runs that, never the copy in the tag being checked (docs/release.md, "Signed tags").
+Standard library only and imports nothing from this repository: the release-pipeline repo runs
+its own reviewed copy, never the copy in the tag being checked (docs/release.md, "Signed tags").
 """
 
 import argparse
@@ -27,7 +29,7 @@ import sys
 
 VERSION_RE = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?"
 PUBLIC_RE = re.compile(rf"v({VERSION_RE})")
-DROP_RE = re.compile(rf"drop-({VERSION_RE})-e(0|[1-9]\d*)")
+DROP_RE = re.compile(rf"drop-({VERSION_RE})-e(0[1-9]|[1-8][0-9]|9[0-8])")
 SSH_BEGIN = "-----BEGIN SSH SIGNATURE-----"
 SSH_END = "-----END SSH SIGNATURE-----"
 OTHER_BEGINS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN SIGNED MESSAGE-----")
@@ -38,7 +40,7 @@ class Fail(Exception):
 
 
 def parse_name(tag):
-    """("public", version, None) or ("drop", version, engine release); Fail otherwise."""
+    """("public", version, None) or ("drop", version, NN); Fail otherwise."""
     # fullmatch: "$" would let a trailing newline through
     m = PUBLIC_RE.fullmatch(tag)
     if m:
@@ -63,8 +65,8 @@ def signer_lines(path):
 
 
 def split_tag_object(body):
-    """(headers dict, signature) of a tag object's text. Fail unless it ends with exactly one SSH
-    signature block."""
+    """(headers dict, signature) of a tag object's text. Fail unless it ends with exactly one
+    SSH signature block."""
     head, _, _ = body.partition("\n\n")
     headers = {}
     for line in head.splitlines():
@@ -104,17 +106,27 @@ def file_at(repo, commit, path):
     return r.stdout
 
 
+def engine_release(repo, commit):
+    """release= in engine/UPSTREAM at the commit: the engine a drop ships. Fail unless it is a
+    whole number."""
+    m = re.search(r"^release=(\S+)$", file_at(repo, commit, "engine/UPSTREAM"), re.M)
+    release = m.group(1).strip("\"'") if m else None
+    if release is None or not re.fullmatch(r"[1-9][0-9]*", release):
+        raise Fail(f"engine/UPSTREAM at {commit[:12]} names no engine release (release={release})")
+    return release
+
+
 def verify(repo, tag, allowed_signers, kind="any"):
     """Run every check; return (commit, principal). Raises Fail."""
-    found, version, engine = parse_name(tag)
+    found, version, _ = parse_name(tag)
     if kind != "any" and found != kind:
         raise Fail(f"{tag} is a {found} tag, not {kind}")
     signer_lines(allowed_signers)
     r = run_git(repo, "rev-parse", "-q", "--verify", f"refs/tags/{tag}")
     if r.returncode != 0:
         raise Fail(f"no tag {tag}")
-    # Resolve the ref once: every check below reads this one object, so a ref that moves meanwhile
-    # can't put one object's signature beside another's commit
+    # Resolve the ref once and check only this object, so a ref that moves meanwhile can't pair
+    # one object's signature with another's commit
     ref = r.stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ref):
         raise Fail(f"refs/tags/{tag} resolved to {ref!r}, not an object id")
@@ -136,13 +148,8 @@ def verify(repo, tag, allowed_signers, kind="any"):
     have = file_at(repo, commit, "VERSION").strip()
     if have != version:
         raise Fail(f"{tag} names {version}, but VERSION at {commit[:12]} is {have}")
-    if engine is not None:
-        up = file_at(repo, commit, "engine/UPSTREAM")
-        m = re.search(r"^release=(\S+)$", up, re.M)
-        release = m.group(1).strip("\"'") if m else None
-        if release != engine:
-            raise Fail(f"{tag} names engine release {engine}, but engine/UPSTREAM at {commit[:12]} "
-                       f"says {release}")
+    if found == "drop":
+        engine_release(repo, commit)
     return commit, principal
 
 
@@ -151,15 +158,16 @@ def main(argv=None):
     ap.add_argument("tag")
     ap.add_argument("--allowed-signers", required=True, metavar="FILE")
     ap.add_argument("--repo", default=".", metavar="DIR")
-    # Required: the public route must pass --kind public, so a drop tag can't pass there by default
+    # Required, so a drop tag can't pass the public route by default
     ap.add_argument("--kind", choices=("public", "drop", "any"), required=True)
     args = ap.parse_args(argv)
     try:
         commit, principal = verify(args.repo, args.tag, args.allowed_signers, args.kind)
+        engine = f", engine release {engine_release(args.repo, commit)}" if args.tag.startswith("drop-") else ""
     except Fail as e:
         print(f"::error::{args.tag}: {e}")
         return 1
-    print(f"OK {args.tag} -> {commit} signed by {principal}")
+    print(f"OK {args.tag} -> {commit} signed by {principal}{engine}")
     return 0
 
 

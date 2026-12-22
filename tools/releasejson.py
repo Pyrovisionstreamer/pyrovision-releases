@@ -1,7 +1,7 @@
 """The release.json rules shared by make-release-json.py, check-files.py and summary.py.
 
 Source of the rules: docs/design/release-json.md (DRAFT r7) section 1 (byte rules 1.1, fields
-1.2) and section 6 (versionCode), at the product repo's main 898c510e. Standard library only;
+1.2) and section 6 (versionCode), at the product repo's 3e21edd4. Standard library only;
 runs on the runner's Python 3.12.
 """
 
@@ -14,6 +14,7 @@ import time
 import unicodedata
 
 MAX_JSON = 256 * 1024
+MAX_DEPTH = 126  # serde_json's own limit is 127 levels
 MAX_SIG = 16 * 1024
 
 TOP_KEYS = ("schema", "type", "channel", "kind", "version", "versionCode", "seq", "root_version",
@@ -25,9 +26,28 @@ FILE_KEYS = ("name", "size", "sha256", "kind", "platform", "urls")
 
 # files[] order in the written form: the order of both examples in the design (1.3, 1.4)
 KIND_ORDER = ("msi", "msi-store", "setup-exe", "arch-pkg", "deb", "rpm", "apk", "aab",
-              "source-bundle", "host-licence", "keyring-pkg")
+              "source-bundle", "engine-source", "tv-source", "host-licence", "keyring-pkg")
 PLATFORM_RE = re.compile(r"windows-x64|linux-x86_64-arch|debian-13-amd64|fedora-[1-9][0-9]-x86_64"
                          r"|android|any")
+
+# The platforms a release can have. For each: the kinds that must be there once each, and the
+# kinds that may be. The engine is GPL and the TV app holds PyroWave, so their source goes with them.
+PLATFORMS = {
+    "windows": (("msi", "setup-exe", "engine-source"), ("msi-store",)),
+    "linux": (("arch-pkg", "engine-source"), ("deb", "rpm")),
+    "android": (("apk", "tv-source"), ("aab",)),
+}
+# A stub round makes only these
+STUB_KINDS = {"windows": "msi", "linux": "arch-pkg", "android": "apk"}
+# Kinds of no platform
+COMMON_KINDS = ("source-bundle", "host-licence", "keyring-pkg")
+# What a file's `platform` may be, by its kind; the other kinds are "any"
+KIND_PLATFORM_RE = {
+    "msi": "windows-x64", "msi-store": "windows-x64", "setup-exe": "windows-x64",
+    "arch-pkg": "linux-x86_64-arch", "keyring-pkg": "linux-x86_64-arch|any",
+    "deb": "debian-13-amd64", "rpm": "fedora-[1-9][0-9]-x86_64", "apk": "android", "aab": "android",
+}
+PLATFORMS_LINE_RE = re.compile(r"Platforms: ([a-z]+(?:, [a-z]+)*)")
 
 # Design 1.2: drop X.Y.Z-eNN (NN 01-98), public X.Y.Z; X <= 2099, Y and Z <= 99, no leading zeros
 VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)"
@@ -94,6 +114,51 @@ def check_notes(notes):
     for c in notes:
         if c != "\n" and spoofs_text(c):
             raise Bad(f"notes holds the character U+{ord(c):04X} (control, bidi or zero-width)")
+
+
+def platforms_of(notes):
+    """The platforms the owner signed for: the notes' last line, "Platforms: linux, android".
+    The notes are the tag's message, so a build job that failed or was skipped can't change it."""
+    lines = notes.rstrip(" \t\r\n").split("\n")
+    # also as a reader sees it: **Platforms:**, a full-width colon, a Unicode line break before it
+    seen = unicodedata.normalize("NFKC", "\n".join(lines[:-1])).lower()
+    if any(re.match(r"[\W_]*platforms[\W_]*:", line) for line in seen.splitlines()):
+        raise Bad("only the last line of the notes may start with \"Platforms:\"")
+    m = PLATFORMS_LINE_RE.fullmatch(lines[-1])
+    got = m.group(1).split(", ") if m else []
+    if not got or got != [p for p in PLATFORMS if p in got]:
+        raise Bad("the last line of the notes must name the release's platforms, in this order: "
+                  f"Platforms: {', '.join(PLATFORMS)} (leave out what the release does not have)")
+    return got
+
+
+def check_platforms(m):
+    """The files are the complete set of every platform the notes name, and nothing of another."""
+    named = platforms_of(m["notes"])
+    kinds = [f["kind"] for f in m["files"]]
+    allowed = set(COMMON_KINDS)
+    for p in named:
+        must, may = PLATFORMS[p]
+        allowed.update(must, may)
+        if is_stub(m):
+            must = (STUB_KINDS[p],)
+        elif p == "android" and m["kind"] == "drop":
+            must += ("aab",)  # design 1.4: the AAB is released with drops
+        for k in must:
+            if kinds.count(k) != 1:
+                raise Bad(f"the notes name {p}, so files[] must hold exactly one {k}, not {kinds.count(k)}")
+    for f in m["files"]:
+        if f["kind"] not in allowed:
+            raise Bad(f"{f['name']} ({f['kind']}) belongs to no platform the notes name "
+                      f"({', '.join(named)})")
+        if not re.fullmatch(KIND_PLATFORM_RE.get(f["kind"], "any"), f["platform"]):
+            raise Bad(f"{f['name']}: a {f['kind']} is not for platform {f['platform']}")
+    # an rpm is per Fedora version; any other kind comes once
+    pairs = [(f["kind"], f["platform"] if f["kind"] == "rpm" else "") for f in m["files"]]
+    for k, p in pairs:
+        if pairs.count((k, p)) > 1:
+            raise Bad(f"files[] holds more than one {k}{' for ' + p if p else ''}")
+    return named
 
 
 def check_date(s, what="date"):
@@ -271,15 +336,15 @@ MAX_SEQ_GAP = 1000
 # refused too (else a wrong clock at signing time would make a tag young for good).
 MAX_TAG_AGE_SECONDS = 7 * 86400
 
-# The Host's link pins (host/app/core/src/release_manifest.rs at main 898c510e: PKG_HOST,
-# GITHUB_OWNER, GITHUB_PUBLIC_REPO, the github_repo list in validate(), pinned_url). Under the
+# The Host's link pins (host/app/core/src/release_manifest.rs at 3e21edd4: PKG_HOST,
+# GITHUB_OWNER, GITHUB_PUBLIC_REPO, TARGET_REPOS, pinned_url). Under the
 # production namespace these, and only these, are accepted: a release the Host would refuse is
 # never signed or published (design 1.2 M9: one off-pin url refuses the whole manifest).
 APP_PINS = {
     "pkg_host": "pkg.pyrovision.app",
     "owner": "Pyrovisionstreamer",
-    "asset_repo": "pyrovision",
-    "github_repos": ("pyrovision-testers", "pyrovision"),
+    "asset_repo": "pyrovision-releases",
+    "github_repos": ("pyrovision-releases",),
 }
 
 
@@ -369,7 +434,7 @@ def check_next(m, published, now):
     seq above the published seq, by at most MAX_SEQ_GAP (a gap is a seq signed and abandoned:
     burned, never reused), and date later than the published date. Nothing published: seq 1 to
     MAX_SEQ_GAP. And date no older than MAX_AGE_SECONDS at `now` (epoch seconds), and not in the
-    future. The Host has exactly one msi for windows-x64 to install (pick_msi)."""
+    future. And the files are what the signed notes say (check_platforms)."""
     if published is not None:
         if m["root_version"] == published["root_version"]:
             if m["seq"] <= published["seq"]:
@@ -391,8 +456,7 @@ def check_next(m, published, now):
                   f"{MAX_AGE_SECONDS // 3600} (build again and sign the new one)")
     if age < -MAX_FUTURE_SECONDS:
         raise Bad(f"release.json's date {m['date']} is in the future")
-    if len([f for f in m["files"] if f["kind"] == "msi" and f["platform"] == "windows-x64"]) != 1:
-        raise Bad("files[] has no msi for windows-x64 (the Host's pick_msi needs exactly one)")
+    check_platforms(m)
 
 
 def _ordered(obj, keys):
@@ -427,24 +491,52 @@ def _no_constant(name):
     raise Bad(f"{name} is not JSON")
 
 
-def loads(data):
-    """Parse release.json bytes as strictly as the Host's byte rules (1.1): size, UTF-8, no BOM,
-    no NUL, no duplicate key at any level. Then validate."""
-    if len(data) > MAX_JSON:
-        raise Bad(f"release.json is {len(data)} bytes; at most {MAX_JSON}")
+def _finite(text):
+    v = float(text)
+    if v in (float("inf"), float("-inf")):
+        raise Bad(f"the number {text[:20]} is out of range")
+    return v
+
+
+def _integer(text):
+    # serde_json reads an integer past 64 bits as a float; no field needs one
+    if len(text) > 20:
+        raise Bad(f"the number {text[:20]}... is out of range")
+    return int(text)
+
+
+def _too_deep(v, left=MAX_DEPTH):
+    if not isinstance(v, (dict, list)):
+        return False
+    return left == 0 or any(_too_deep(x, left - 1) for x in (v.values() if isinstance(v, dict) else v))
+
+
+def strict_json(data, most, what):
+    """Parse bytes as strictly as the Host's byte rules (1.1): size, UTF-8, no BOM, no NUL, no
+    duplicate key at any level, no number or nesting its parser refuses."""
+    if len(data) > most:
+        raise Bad(f"{what} is {len(data)} bytes; at most {most}")
     if data.startswith(b"\xef\xbb\xbf"):
-        raise Bad("release.json starts with a BOM")
+        raise Bad(f"{what} starts with a BOM")
     if b"\x00" in data:
-        raise Bad("release.json holds a NUL byte")
+        raise Bad(f"{what} holds a NUL byte")
     try:
-        text = data.decode("utf-8")
+        v = json.loads(data.decode("utf-8"), object_pairs_hook=_no_dupes, parse_constant=_no_constant,
+                       parse_float=_finite, parse_int=_integer)
     except UnicodeDecodeError as e:
-        raise Bad(f"release.json is not UTF-8: {e}")
-    try:
-        m = json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_constant)
+        raise Bad(f"{what} is not UTF-8: {e}")
     except json.JSONDecodeError as e:
-        raise Bad(f"release.json is not JSON: {e}")
-    return validate(m)
+        raise Bad(f"{what} is not JSON: {e}")
+    except RecursionError:
+        raise Bad(f"{what} is nested too deep")
+    if _too_deep(v):
+        raise Bad(f"{what} is nested too deep")
+    return v
+
+
+def loads(data):
+    """release.json's bytes under the byte rules, then validate."""
+    return validate(strict_json(data, MAX_JSON, "release.json"))
 
 
 def read(path):

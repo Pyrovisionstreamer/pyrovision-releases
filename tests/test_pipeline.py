@@ -11,9 +11,11 @@ are the ones REHEARSAL.md quotes (test_rehearsal_quotes).
 Run: python3 -m unittest discover -s tests   (needs git, ssh-keygen, jq, bash)
 """
 
+import base64
 import calendar
 import fcntl
 import filecmp
+import hashlib
 import json
 import os
 import re
@@ -26,7 +28,9 @@ import termios
 import threading
 import time
 import unittest
+from unittest import mock
 
+import rootkit
 import wfrun
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,7 +79,8 @@ class Pipeline(unittest.TestCase):
         os.makedirs(self.p("r2"))
         os.makedirs(self.p("gh", "runs"))
         self.vars = {"PV_STUB_PAYLOAD": "1", "RELEASE_NAMESPACE": NS, "SOURCE_REPO": SRC_REPO,
-                     "PKG_BASE": PKG, "R2_BUCKET": "bucket", "R2_ENDPOINT": "https://r2.invalid"}
+                     "PKG_BASE": PKG, "R2_BUCKET": "bucket", "R2_ENDPOINT": "https://r2.invalid",
+                     "APK_CERT_SHA256": hashlib.sha256(b"throwaway keystore").hexdigest()}
         self.runs = 0
         self.last_build_second = 0
         self.key = self.p("key")
@@ -146,7 +151,7 @@ class Pipeline(unittest.TestCase):
     def cut(self, version, signers=None, extra=None, notes_text=None):
         notes = self.p(f"notes-{version}.txt")
         with open(notes, "w") as f:
-            f.write(notes_text or f"Pyrovision {version}.\n\n# this line stays\n")
+            f.write(notes_text or f"Pyrovision {version}.\n\n# this line stays\n\nPlatforms: windows, linux, android\n")
         env = dict(self.env, PV_PUBLIC_REPO=self.pub, PV_SOURCE_REMOTE=self.remote,
                    PV_SIGNING_KEY=self.key, PV_PUSH_KEY=self.p("no-push-key"),
                    PV_SIGNERS=signers or self.signers, PV_CHECK_HISTORY="skip",
@@ -198,6 +203,11 @@ class Pipeline(unittest.TestCase):
                 return False, r.stderr
             with open(os.path.join(ws, "allowed_signers"), "w") as f:
                 f.write(r.stdout)
+            # root/, when that commit holds it
+            for path in self.git(self.rel_main, "ls-tree", "-r", "--name-only", sha or "main", "root/").split():
+                os.makedirs(os.path.join(ws, "root"), exist_ok=True)
+                with open(os.path.join(ws, path), "w") as f:
+                    f.write(self.sh("git", "-C", self.rel_main, "show", f"{sha or 'main'}:{path}").stdout)
             return True, "checked out main"
 
         def upload(ws, w):
@@ -242,8 +252,9 @@ class Pipeline(unittest.TestCase):
                              captured=self.captured)
 
     def build(self, tag, ref="refs/heads/main", vars_=None, env=None, upto=None, seq_after=None,
-              sha=None, secrets=None, real_apk=False):
-        """build.yml with TAG: every job from the file, in the order of its needs. Returns
+              sha=None, secrets=None, real_apk=False, before=None):
+        """build.yml with TAG: every job from the file, in the order of its needs. BEFORE: {job:
+        function of the artifacts' folder}, called before that job. Returns
         (run id, {job: Job}). The run is recorded for publish.yml's check (the fake gh)."""
         self.runs += 1
         run_id = str(self.runs)
@@ -255,6 +266,8 @@ class Pipeline(unittest.TestCase):
         for job_id in wfrun.order("build.yml"):  # from the needs: in the file (review 3, L4)
             c = self.ctx({"tag": tag, **({"seq_after": seq_after} if seq_after is not None else {})},
                          needs=needs, ref=ref, vars_=vars_, sha=sha, secrets=secrets)
+            if job_id in (before or {}):
+                before[job_id](self.p("artifacts", run_id))
             j = self.job("build.yml", job_id, run_id, c, env=env, replace=replace)
             jobs[job_id] = j
             needs[job_id] = {"result": j.result, "outputs": j.outputs}
@@ -281,7 +294,7 @@ class Pipeline(unittest.TestCase):
         def stub_apk(ws, step_env):
             os.makedirs(os.path.join(ws, "out", "apk"), exist_ok=True)
             with open(os.path.join(ws, "out", "apk", f"pyrovision-tv-{step_env['VERSION']}.apk"), "w") as f:
-                f.write(f"PYROVISION STUB PAYLOAD {step_env['VERSION']} (not an APK)\n")
+                f.write(f"PYROVISION STUB PAYLOAD {step_env['VERSION']} (not an APK) versionCode={step_env['CODE']}\n")
             return True, "stand-in APK (an Android SDK is not needed here)", {"apk": "1"}
 
         replace = {MSI_STEP: stub_msi}
@@ -443,10 +456,20 @@ class Pipeline(unittest.TestCase):
             jobs["check"] = self.job("publish.yml", "check", pid, self.ctx(inputs, ref=ref, vars_=vars_, sha=sha), env=env)
             if jobs["check"].result != "success":
                 return jobs
-        needs = {"check": {"result": "success", "outputs": {"run": run_id}}}
+            outputs = jobs["check"].outputs
+        else:
+            outputs = {"run": run_id, "roots": self.roots_shown()}
+        needs = {"check": {"result": "success", "outputs": outputs}}
         jobs["publish"] = self.job("publish.yml", "publish", pid,
                                    self.ctx(inputs, needs=needs, ref=ref, vars_=vars_, sha=sha), env=env)
         return jobs
+
+    def roots_shown(self):
+        """The check job's output `roots`, for main as it is now."""
+        names = self.git(self.rel_main, "ls-tree", "--name-only", "main", "root/").split()
+        lines = "".join(hashlib.sha256(subprocess.run(["git", "-C", self.rel_main, "show", f"main:{n}"], check=True, capture_output=True,
+                                                      env=self.env).stdout).hexdigest() + f"  main-{n}\n" for n in sorted(names))
+        return hashlib.sha256(lines.encode()).hexdigest()
 
     def published(self, jobs):
         self.assertEqual(jobs.get("check", jobs["publish"]).result, "success", jobs)
@@ -677,7 +700,8 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(jobs["manifest"].result, "skipped")
         _, jobs = self.build("v0.0.1", vars_={"PV_STUB_PAYLOAD": ""})
         self.assertEqual(jobs["verify-tag"].result, "failure")
-        self.assertIn("PV_STUB_PAYLOAD is off but the real build jobs are still TODO blocks", jobs["verify-tag"].log)
+        self.assertRegex(jobs["verify-tag"].log, "PV_STUB_PAYLOAD is off but the real build jobs are still TODO blocks"
+                         "|the tag names windows, and build.yml has no Windows build job yet")
         run = self.built("v0.0.1")  # a stub under the staging namespace: allowed
         rel, files = self.release_of(run), self.files_of(run)
         self.assertIn("PYROVISION STUB PAYLOAD", self.run_ok("jq", "-r", ".notes", rel).split("\n")[0])
@@ -706,18 +730,45 @@ class Pipeline(unittest.TestCase):
         co = self.p("co-nostub")
         self.run_ok("git", "clone", "-q", "-b", "updates", self.updates, co)
         rel = self.p("nostub.json")
+        files = self.p("nostub-files")  # the whole set of files, as a real build has it
+        shutil.copytree(self.files_of(run), files)
+        for name in ("Pyrovision-Host-0.0.1-x64-setup.exe", "pyrovision-engine-source-0.0.1.tar.zst",
+                     "pyrovision-tv-source-0.0.1.tar.zst"):
+            with open(os.path.join(files, name), "w") as f:
+                f.write("x")
         self.run_ok("python3", os.path.join(TOOLS, "make-release-json.py"), "build", "--tag", "v0.0.1",
                     "--repo", REL_REPO, "--commit", commit, "--tree", tree,
                     "--tag-object", os.path.join(msgs, "tag-object.txt"),
                     "--commit-object", os.path.join(msgs, "commit-object.txt"),
-                    "--files", self.files_of(run), "--published", co, "--out", rel,
+                    "--files", files, "--published", co, "--roots", self.p("no-roots"), "--out", rel,
                     "--pkg-base", PKG, "--namespace", NS)
         self.assertNotIn("STUB", self.run_ok("jq", "-r", ".notes", rel))
-        r = self.sh("python3", os.path.join(TOOLS, "check-files.py"), rel, "--files", self.files_of(run),
+        r = self.sh("python3", os.path.join(TOOLS, "check-files.py"), rel, "--files", files,
                     "--namespace", "pyrovision-release")
         self.assertNotEqual(r.returncode, 0)  # off the app's pins, or a stub file: either stops it
 
     # ------------------------------------------------------- release-sign.sh (M2, M6, L3)
+
+    def test_the_hosts_verifier_gets_the_checkouts_root(self):
+        """The published v2/ lacks a root that goes out with this release, so root/ beside the
+        script is the default; a folder whose newest root is another one stops first."""
+        self.snapshot("0.0.1")
+        self.assertEqual(self.cut("0.0.1").returncode, 0)
+        run = self.built("v0.0.1")
+        fake = self.p("verifier")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\necho "$2" >> {self.p("verified")}\n')
+        os.chmod(fake, 0o755)
+        rel = self.sign(run, dict(self.sign_env(), PV_RELEASE_VERIFY=fake))[2]
+        os.unlink(rel + ".sig")
+        kit = rootkit.Kit("-staging")
+        rootkit.write(self.p("v2", "root"), {1: kit.signed(kit.root(1), 30, 31), 2: kit.signed(kit.root(2), 30, 31)})
+        r, _ = self.try_sign(run, dict(self.sign_env(), PV_RELEASE_VERIFY=fake, PV_V2_DIR=self.p("v2")))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("allowed_signers and root 2 differ", r.stdout + r.stderr)
+        self.assertNotIn("sig_b64", r.stdout)
+        with open(self.p("verified")) as f:
+            self.assertEqual(f.read(), REPO + "\n")
 
     def test_sign_shows_every_address_before_the_key(self):
         """M6: the signer sees every download address before the PIN prompt, and one line
@@ -906,7 +957,7 @@ class Pipeline(unittest.TestCase):
         self.assertFalse(self.local_tag("v0.0.1"))
         # notes with non-ASCII are shown visibly before the key
         self.snapshot("0.0.1")
-        r = self.cut("0.0.1", notes_text="Pyrovision 0.0.1: café аpp.\n")
+        r = self.cut("0.0.1", notes_text="Pyrovision 0.0.1: café аpp.\n\nPlatforms: windows, linux, android\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         out, _, _ = self.sign(self.built("v0.0.1"))
         self.assertIn("caf<U+00E9> <U+0430>pp.", out)
@@ -986,7 +1037,7 @@ class Pipeline(unittest.TestCase):
         inputs = {"run_id": run2, "sig_b64": b64}
         c = self.job("publish.yml", "check", pid, self.ctx(inputs))
         self.assertEqual(c.result, "success", c)
-        needs = {"check": {"result": "success", "outputs": {"run": run2}}}
+        needs = {"check": {"result": "success", "outputs": {"run": run2, "roots": self.roots_shown()}}}
         p = self.job("publish.yml", "publish", pid, self.ctx(inputs, needs=needs),
                      replace={step: lambda ws, e: (False, "stand-in: this step failed")})
         self.assertEqual((p.result, p.steps[-1]), ("failure", step))
@@ -1077,10 +1128,10 @@ class Pipeline(unittest.TestCase):
         self.assertFalse(os.path.exists(self.p("r2", "bucket", "releases")))
         self.assertFalse(os.path.exists(self.p("gh", "releases.json")) and "v0.0.1" in open(self.p("gh", "releases.json")).read())
 
-    def test_drop_release_e12(self):
-        """M5: the drop the rehearsal uses (drop-0.0.3-e12, engine release 12) goes the whole way;
-        e01 is refused by the copied verifier's rule before the key (OPEN.md item 1)."""
-        self.snapshot("0.0.3", engine_release=12)
+    def test_drop_release(self):
+        """M5: a drop goes the whole way; its number is a counter, not the engine release (91 here).
+        e1, e99 and a tree with no engine release are refused before the key."""
+        self.snapshot("0.0.3", engine_release=91)
         r = self.cut("0.0.3-e12")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         run = self.built("drop-0.0.3-e12")
@@ -1088,11 +1139,212 @@ class Pipeline(unittest.TestCase):
         self.published(self.publish(run, b64))
         self.assertIn("testers 0.0.3-e12", self.git(self.updates, "log", "-1", "--format=%s", "updates"))
         self.assertIn("drop-0.0.3-e12", open(self.p("gh", "releases.json")).read())
-        self.snapshot("0.0.4", engine_release=1)
-        r = self.cut("0.0.4-e01")
+        self.snapshot("0.0.4", engine_release="none")
+        for version, why in (("0.0.4-e01", "names no engine release"), ("0.0.4-e1", "breaks the version rules"),
+                             ("0.0.4-e99", "breaks the version rules")):
+            r = self.cut(version)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(why, r.stdout + r.stderr)
+            self.assertFalse(self.local_tag(f"drop-{version}"))
+        self.snapshot("0.0.4", engine_release=92)
+        self.assertEqual(self.cut("0.0.4-e01").returncode, 0)
+
+    # --------------------------------------------- the platforms the signed notes name
+
+    def test_release_without_windows(self):
+        """The owner's notes name linux and android: a build with no Windows files is published, and
+        a build that has them stops. With windows in the notes, a build without them stops: a failed
+        Windows build never becomes a release without Windows."""
+        write = next(st["run"] for st in wfrun.workflow("build.yml")["jobs"]["manifest"]["steps"]
+                     if st.get("name") == "write release.json")
+
+        def other_windows_files(ws, step_env):
+            """The step, after the MSI is taken away; or put there, for a tag that names no windows."""
+            win = os.path.join(ws, "win")
+            if os.path.isdir(win):
+                shutil.rmtree(win)
+            else:
+                os.mkdir(win)
+                with open(os.path.join(win, f"Pyrovision-Host-{step_env['TAG'].removeprefix('drop-')}-x64.msi"), "w") as f:
+                    f.write("an MSI from nowhere")
+            env = dict(self.env, **step_env, GITHUB_REPOSITORY=REL_REPO, GITHUB_STEP_SUMMARY=os.devnull)
+            r = subprocess.run(["bash", "-e", "-c", write], cwd=ws, env=env, capture_output=True, text=True)
+            return r.returncode == 0, r.stdout + r.stderr
+
+        def build(tag, wrong=False):
+            steps = self.stub_steps()
+            if wrong:
+                steps["write release.json"] = other_windows_files
+            with mock.patch.object(self, "stub_steps", lambda real_apk=False: steps):
+                return self.build(tag)
+        self.snapshot("0.0.1", engine_release=91)
+        self.assertEqual(self.cut("0.0.1-e01").returncode, 0)
+        _, jobs = build("drop-0.0.1-e01", wrong=True)
+        self.assertEqual(jobs["manifest"].result, "failure")
+        self.assertIn("the notes name windows, so files[] must hold exactly one msi", "\n".join(self.captured))
+        linux_tv = "First.\n\nPlatforms: linux, android\n"
+        self.assertEqual(self.cut("0.0.1-e02", notes_text=linux_tv).returncode, 0)
+        _, jobs = build("drop-0.0.1-e02", wrong=True)
+        self.assertEqual(jobs["manifest"].result, "failure")
+        self.assertIn("(msi) belongs to no platform the notes name", "\n".join(self.captured))
+        run, jobs = build("drop-0.0.1-e02")
+        self.assertEqual(jobs["manifest"].result, "success", jobs)
+        out, b64, _ = self.sign(run)
+        self.published(self.publish(run, b64))
+        self.assertEqual(self.daily().result, "success")
+        # and the next release with Windows follows it
+        self.assertEqual(self.cut("0.0.1-e03").returncode, 0)
+        run, _ = build("drop-0.0.1-e03")
+        self.published(self.publish(run, self.sign(run)[1]))
+
+    # --------------------------------------------- root 1
+
+    def test_publish_places_the_roots_in_order_before_the_manifest(self):
+        kit = rootkit.Kit("-staging")
+        one = kit.signed(kit.root(1), 30, 31)
+        # a stolen Y1: root 2 drops its keys
+        two = kit.signed(kit.root(2, hardware=(32, 33), release=(2, 3)), 30, 32)
+        rel, plain = self.rel_work, self.p("plain_signers")
+        shutil.copy(self.signers, plain)
+
+        def put_signers(*seeds):
+            with open(self.signers, "w") as f:
+                f.write(kit.signers(*seeds))
+            self.main_sha()
+
+        def put_roots(files):
+            shutil.rmtree(os.path.join(rel, "root"), ignore_errors=True)
+            rootkit.write(os.path.join(rel, "root"), files)
+            self.git(rel, "add", "-A", "root")
+            self.git(rel, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "root")
+            self.git(rel, "push", "-q", self.rel_main, "main")
+
+        def tag(version, seed):
+            """release-cut.sh's tag, signed again by release key SEED (ssh-keygen here has no hardware key)."""
+            ref = f"refs/tags/v{version}"
+            text = self.git(self.remote, "cat-file", "tag", ref).partition("-----BEGIN SSH SIGNATURE-----")[0]
+            r = self.sh("git", "-C", self.remote, "hash-object", "-t", "tag", "-w", "--stdin",
+                        input=text + kit.release_block(text.encode(), seed, b"git"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.git(self.remote, "update-ref", ref, r.stdout.strip())
+
+        def cut(version, seed):
+            self.snapshot(version)
+            r = self.cut(version, signers=plain)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            tag(version, seed)
+
+        def sign(run, seed):
+            with open(self.release_of(run), "rb") as f:
+                return base64.b64encode(kit.release_block(f.read(), seed, NS.encode()).encode()).decode()
+
+        def built(version, seed):
+            run = self.built("v" + version)
+            return run, sign(run, seed)
+
+        def refused(run, b64, why):
+            for only, job in ((None, "check"), ("publish", "publish")):
+                jobs = self.publish(run, b64, only=only)
+                self.assertEqual(jobs[job].result, "failure")
+                self.assertIn(why, jobs[job].log)
+
+        def puts():
+            with open(self.p("r2", "puts.log")) as f:
+                return [line.split("\t")[0] for line in f]
+
+        def log(n):
+            return self.git(self.updates, "log", f"-{n}", "--format=%s", "updates").split("\n")
+
+        put_signers(1, 2)
+        cut("0.0.1", 1)
+        run, b64 = built("0.0.1", 1)
+        put_roots({1: (one[0], kit.signed(kit.root(1), 30, 30)[1])})  # no hardware signature
+        self.assertEqual(self.publish(run, b64)["check"].result, "failure")
+        put_roots({1: one})
+        jobs = self.publish(run, b64)
+        self.published(jobs)
+        self.assertIn("for good: root 1: sha256 " + hashlib.sha256(one[0]).hexdigest()[:12], jobs["check"].summary)
+        self.assertEqual(log(2)[1], "root 1")
+        self.assertIn("public 0.0.1", log(1)[0])
+        self.assertEqual(self.git(self.updates, "show", "updates:v2/root/1.json").encode().strip(), one[0].strip())
+        order = [puts().index(k) for k in ("updates/v2/root/1.json.sig", "updates/v2/root/1.json",
+                                           "updates/v2/public.json")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(self.daily().result, "success")
+
+        # root 2 goes out with the next release; root 1 is left alone
+        cut("0.0.2", 1)
+        run, b64 = built("0.0.2", 1)
+        for files, why in (({1: one, 3: two}, "lacks 2.json"),
+                           ({1: one, 2: kit.signed(kit.root(2), 40, 41)}, "none of the roots"),
+                           ({1: kit.signed(kit.root(1), 30, 32), 2: two}, "a published root never changes")):
+            put_roots(files)
+            jobs = self.publish(run, b64)
+            self.assertEqual(jobs["check"].result, "failure")
+            self.assertIn(why, jobs["check"].log)
+        # root 2 dropped Y1 and allowed_signers still lists it: Y1's release would publish, and
+        # every Host would refuse it
+        put_roots({1: one, 2: two})
+        before = len(puts())
+        differ = "allowed_signers and root 2 differ: line 2 is not a release key of root 2; Y3 of root 2 is missing"
+        refused(run, b64, differ)
+        _, jobs = self.build("v0.0.2", upto="verify-tag")
+        self.assertEqual(jobs["verify-tag"].result, "failure")
+        self.assertIn(differ, jobs["verify-tag"].log)
+        # a root that reached main after the page you approved from
+        shown = self.roots_shown()
+        put_roots({1: one})
+        with mock.patch.object(self, "roots_shown", lambda: shown):
+            jobs = self.publish(run, b64, only="publish")
+        self.assertEqual(jobs["publish"].result, "failure")
+        self.assertIn("root/ on main is not what the page you approved showed", jobs["publish"].log)
+        put_roots({1: one, 2: two})
+        self.assertEqual(len(puts()), before)
+        # both changed: the build from before root 2 says root_version 1, which stays below what
+        # the stolen Y1 can have signed as (1, any seq)
+        put_signers(2, 3)
+        refused(run, b64, "Could not verify signature.")
+        refused(run, sign(run, 2), "release.json names root 1, but the newest root on main is 2")
+        self.assertEqual(len(puts()), before)
+        _, jobs = self.build("v0.0.2", upto="verify-tag")   # Y1's tag
+        self.assertEqual(jobs["verify-tag"].result, "failure")
+        tag("0.0.2", 2)
+        run, b64 = built("0.0.2", 2)
+        jobs = self.publish(run, b64)
+        self.published(jobs)
+        self.assertIn("for good: root 2: sha256 " + hashlib.sha256(two[0]).hexdigest()[:12], jobs["check"].summary)
+        self.assertNotIn("for good: root 1", jobs["check"].summary)
+        self.assertEqual(puts()[before:before + 2], ["updates/v2/root/2.json.sig", "updates/v2/root/2.json"])
+        self.assertNotIn("updates/v2/root/1.json", puts()[before:])
+        self.assertEqual(log(2)[1], "root 2")
+        m = json.loads(self.git(self.updates, "show", "updates:v2/public.json"))
+        self.assertEqual((m["root_version"], m["seq"]), (2, 2))  # the release that carries root 2 names it
+        self.assertEqual(self.daily().result, "success")
+
+        # R2 lost both roots: root 2 waits for root 1, and finish_r2 puts both back in order
+        gone = [self.p("r2", "bucket", "updates", "v2", "root", n + e) for n in ("1.json", "2.json") for e in ("", ".sig")]
+        for p in gone:
+            os.unlink(p)
+        self.assertEqual(self.daily().result, "failure")
+        before = len(puts())
+        two_json = os.path.join(rel, "root", "2.json")
+        r = self.sh("bash", os.path.join(TOOLS, "r2-upload.sh"), "root", two_json, two_json + ".sig", "-", env=self.env)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("is not a release tag", r.stdout + r.stderr)
-        self.assertFalse(self.local_tag("drop-0.0.4-e01"))
+        self.assertIn("root 2 must wait for it", r.stderr)
+        jobs = self.finish_r2("public")
+        self.assertEqual(jobs["finish-r2"].result, "success", jobs["finish-r2"].log)
+        self.assertIn("writes this root to R2 if it is not there yet: root 2", jobs["finish-r2-check"].summary)
+        self.assertEqual(puts()[before:], [f"updates/v2/root/{n}.json{e}" for n in (1, 2) for e in (".sig", "")])
+        self.assertEqual(self.daily().result, "success")
+
+        # a re-run on a commit from before a root change places and names main's roots of now
+        old = self.main_sha()
+        cut("0.0.3", 2)
+        run, b64 = built("0.0.3", 2)
+        put_roots({1: one, 2: two, 3: kit.signed(kit.root(3, hardware=(32, 33), release=(2, 3)), 30, 33)})
+        jobs = self.publish(run, b64, sha=old, only="publish")
+        self.assertEqual(jobs["publish"].result, "failure")
+        self.assertIn("release.json names root 2, but the newest root on main is 3", jobs["publish"].log)
 
     # ------------------------------------------------- release-cut.sh checks first (M-a, M-d)
 
@@ -1122,13 +1374,13 @@ class Pipeline(unittest.TestCase):
 
         self.snapshot("0.0.2", engine_release=11)  # test 20 as the review found it: no new snapshot
         refused(self.cut("0.0.3"), "v0.0.3 names 0.0.3, but VERSION at")
-        refused(self.cut("0.0.2-e12"), "names engine release 12, but engine/UPSTREAM", "drop-0.0.2-e12")
         self.snapshot("0.0.3", subject="a commit an agent wrote")
         refused(self.cut("0.0.3"), "the snapshot commit's first line names no Gitea commit")
         self.snapshot("0.0.3", subject=f"Pyrovision 0.0.2, snapshot of {SNAPSHOT_OF}")
         refused(self.cut("0.0.3"), "is not the snapshot of 0.0.3")
         self.snapshot("0.0.3")
         refused(self.cut("0.0.3", notes_text="tab\there\n"), "notes holds the character U+0009")
+        refused(self.cut("0.0.3", notes_text="No platforms.\n"), "the last line of the notes must name")
         refused(self.cut("0.0.3", extra={"PV_SOURCE_REMOTE": self.p("elsewhere.git")}),
                 "(remote github), not to PV_SOURCE_REMOTE")
         self.git(self.pub, "remote", "remove", "github")
@@ -1263,7 +1515,7 @@ class Pipeline(unittest.TestCase):
         for job in ("finish-r2-check", "finish-r2"):  # a normal publish runs neither
             self.assertEqual(self.job("publish.yml", job, str(self.runs), self.ctx(
                 inputs, needs={"finish-r2-check": {"result": "success", "outputs": {}}})).result, "skipped")
-        needs = {"check": {"result": "success", "outputs": {"run": run2}}}
+        needs = {"check": {"result": "success", "outputs": {"run": run2, "roots": self.roots_shown()}}}
         stop = "R2, the channel's update files"
         p = self.job("publish.yml", "publish", str(self.runs), self.ctx(inputs, needs=needs),
                      replace={stop: lambda ws, e: (False, "stand-in: this step failed")})
@@ -1467,7 +1719,7 @@ class Pipeline(unittest.TestCase):
                    PV_TAG_EMAIL=TAG_EMAIL, PV_CHECK_HISTORY=f"env > {self.p('check-env')}")
         notes = self.p("notes")
         with open(notes, "w") as f:
-            f.write("Pyrovision 0.0.1.\n")
+            f.write("Pyrovision 0.0.1.\n\nPlatforms: windows, linux, android\n")
         r = self.sh(os.path.join(REPO, "local", "release-cut.sh"), "0.0.1", notes, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.exists(ran), open(ran).read() if os.path.exists(ran) else "")
@@ -1630,7 +1882,7 @@ class Pipeline(unittest.TestCase):
         if epoch is not None:
             env["GIT_COMMITTER_DATE"] = f"@{epoch} +0000"
         self.run_ok("git", "-C", self.pub, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
-                    "tag", "-s", "-m", f"Pyrovision {version}.", f"v{version}", env=env)
+                    "tag", "-s", "-m", f"Pyrovision {version}.\n\nPlatforms: windows, linux, android", f"v{version}", env=env)
         self.git(self.pub, "push", "-q", self.remote, "main", f"v{version}")
 
     def test_an_old_signed_tag_never_reaches_a_signing_job(self):
@@ -1776,8 +2028,8 @@ class Pipeline(unittest.TestCase):
         self.assertIn("the Android files are NOT signed (PV_SIGN_APK unset)", jobs["manifest"].summary)
         run_id, jobs = self.build("v0.0.1", upto="sign-apk-probe", vars_=AZURE)
         needs = {k: {"result": j.result, "outputs": j.outputs} for k, j in jobs.items()}
-        needs["sign-windows"] = {"result": "success", "outputs": {}}
-        os.makedirs(self.p("artifacts", run_id, "win-signed"))
+        shutil.copytree(self.p("artifacts", run_id, "win-unsigned"), self.p("artifacts", run_id, "win-signed"))
+        needs["sign-windows"] = {"result": "success", "outputs": {"win-signed": needs["stub-payload"]["outputs"]["win-unsigned"]}}
         j = self.job("build.yml", "manifest", run_id,
                      self.ctx({"tag": "v0.0.1"}, needs=needs, vars_={"PV_STUB_PAYLOAD": "0"}))
         self.assertEqual(j.result, "failure")
@@ -1787,6 +2039,38 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(jobs["sign-apk"].result, "failure")
         self.assertIn("the app key's secrets are not set in environment sign-apk", jobs["sign-apk"].log)
         self.assertEqual(jobs["manifest"].result, "skipped")
+
+    def test_a_replaced_artifact_stops_the_build(self):
+        """Any job can delete another's artifact and upload its own under the same name: the app key
+        signs no such file, and release.json lists none and takes no other notes."""
+        self.snapshot("0.0.1")
+        self.assertEqual(self.cut("0.0.1").returncode, 0)
+        kw = {"vars_": {"PV_SIGN_APK": "1"}, "env": self.fake_sdk_env(), "secrets": self.APK_SECRETS}
+
+        def append(name):
+            def change(artifacts):
+                d = os.path.join(artifacts, name)
+                with open(os.path.join(d, sorted(os.listdir(d))[0]), "a") as f:
+                    f.write("versionCode=199\n")
+            return change
+
+        def other_notes(artifacts):
+            p = os.path.join(artifacts, "messages", "tag-object.txt")
+            with open(p) as f:
+                text = f.read()
+            self.assertIn("Platforms: windows, linux, android", text)
+            with open(p, "w") as f:
+                f.write(text.replace("Platforms: windows, linux, android", "Platforms: android"))
+
+        for name, job, change in (("apk-unsigned", "sign-apk", append("apk-unsigned")), ("apk-signed", "manifest", append("apk-signed")),
+                                  ("other-files", "manifest", append("other-files")), ("win-unsigned", "manifest", append("win-unsigned")),
+                                  ("messages", "manifest", other_notes)):
+            with self.subTest(name):
+                run_id, jobs = self.build("v0.0.1", before={job: change}, **kw)
+                self.assertEqual(jobs[job].result, "failure", jobs[job])
+                self.assertIn(f"::error::artifact {name} is not what its job uploaded", jobs[job].log)
+                self.assertFalse(os.path.exists(self.release_of(run_id)))
+                self.assertEqual(os.path.exists(self.p("artifacts", run_id, "apk-signed")), job == "manifest")
 
     def test_a_re_run_of_some_jobs_signs_nothing_on_the_old_tag_check(self):
         """Review 7 M1 (owner: "fix now"): GitHub keeps the result and outputs of the jobs a
@@ -1851,9 +2135,12 @@ class Pipeline(unittest.TestCase):
         with open(ks, "rb") as f:
             import base64
             secrets = {"APK_APP_KEYSTORE": base64.b64encode(f.read()).decode(), "APK_APP_PASSWORD": "rehearsal-only"}
+        der = subprocess.run(["keytool", "-exportcert", "-keystore", ks, "-storepass", "rehearsal-only",
+                              "-alias", "app"], check=True, capture_output=True).stdout
         self.snapshot("0.0.1")
         self.assertEqual(self.cut("0.0.1").returncode, 0)
-        run_id, jobs = self.build("v0.0.1", vars_={"PV_SIGN_APK": "1"}, env=dict(self.env, ANDROID_HOME=sdk),
+        run_id, jobs = self.build("v0.0.1", vars_={"PV_SIGN_APK": "1",
+                                  "APK_CERT_SHA256": hashlib.sha256(der).hexdigest()}, env=dict(self.env, ANDROID_HOME=sdk),
                                   secrets=secrets, real_apk=True)
         self.assertIn("built a real APK: out/apk/pyrovision-tv-0.0.1.apk", jobs["stub-payload"].log)
         self.assertEqual(jobs["sign-apk"].result, "success", jobs["sign-apk"])
@@ -1890,12 +2177,14 @@ class Pipeline(unittest.TestCase):
         sign_if = wfrun.workflow("build.yml")["jobs"]["sign-windows"]["if"]
         azure = {k: "x" for k in ("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_SIGNING_ENDPOINT",
                                   "AZURE_SIGNING_ACCOUNT", "AZURE_SIGNING_PROFILE")}
-        ok = {"verify-tag": {"result": "success", "outputs": {"attempt": "1"}}, "stub-payload": {"result": "success"}}
+        ok = {"verify-tag": {"result": "success", "outputs": {"attempt": "1", "windows": "1"}}, "stub-payload": {"result": "success"}}
         self.assertTrue(wfrun.condition(sign_if, self.ctx({}, needs=ok, vars_=azure)))
         self.assertFalse(wfrun.condition(sign_if, self.ctx({}, needs=ok, vars_=azure, attempt="2")))
         self.assertFalse(wfrun.condition(sign_if, self.ctx({}, needs=dict(ok, **{"verify-tag": {"result": "failure"}}),
                                                             vars_=azure)))
         self.assertFalse(wfrun.condition(sign_if, self.ctx({}, needs=ok, vars_=dict(azure, AZURE_SIGNING_PROFILE=""))))
+        no_windows = dict(ok, **{"verify-tag": {"result": "success", "outputs": {"attempt": "1", "windows": "0"}}})
+        self.assertFalse(wfrun.condition(sign_if, self.ctx({}, needs=no_windows, vars_=azure)))
         self.assertFalse(wfrun.condition(sign_if, self.ctx({}, needs=ok, vars_=azure, ref="refs/heads/x")))
         # unsigned Windows files outside a stub round stop the job "release.json"
         self.snapshot("0.0.1")
@@ -2048,12 +2337,12 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(self.daily().result, "success")
         self.publish(run_b, b64_b)                                              # 19
         self.build("v0.0.2", vars_={"RELEASE_NAMESPACE": "pyrovision-release"})
-        self.cut("0.0.3-e12")                                                   # 20, no snapshot
+        self.cut("0.0.3-e01")                                                   # 20, no snapshot
         self.snapshot("0.0.3", engine_release=12)
         flag = self.p("second-call")
-        self.cut("0.0.3-e12", extra={"PV_CHECK_HISTORY": f"[ ! -e {flag} ] && touch {flag}"})
-        self.assertEqual(self.cut("0.0.3-e12").returncode, 0)
-        run_d = self.built("drop-0.0.3-e12")
+        self.cut("0.0.3-e01", extra={"PV_CHECK_HISTORY": f"[ ! -e {flag} ] && touch {flag}"})
+        self.assertEqual(self.cut("0.0.3-e01").returncode, 0)
+        run_d = self.built("drop-0.0.3-e01")
         _, b64_d, _ = self.sign(run_d)
         self.publish(run_d, b64_d, env=dict(self.env, FAKE_R2_GET_DENIED="1"))  # 18, if it fails
         jobs = self.publish(run_d, b64_d, env=dict(self.env, FAKE_GH_NOT_IMMUTABLE="1"))  # 24

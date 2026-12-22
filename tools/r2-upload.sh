@@ -6,6 +6,9 @@
 #             source/<name>), then releases/<version>/release.json and its .sig
 #   precheck  writes nothing: stops if R2's updates/v2/<channel>.json must not be replaced by this
 #             release (publish runs it before its first write)
+#   root      updates/v2/root/N.json.sig, then N.json (write-once; both 60 s in caches): RELEASE_JSON is
+#             DIR/N.json, checked by check-root.py, and SIG its .sig; FILES_DIR is not read (pass -).
+#             Run it for 1, 2, ... in order: root N stops unless R2 holds root N-1 as DIR has it
 #   manifest  updates/v2/<channel>.json.sig, then updates/v2/<channel>.json (the json last)
 #   archive   updates/v2/archive/<channel>/<root_version>-<seq>.json and .sig (last of all)
 #   finish    manifest, then archive, for a release already published on branch `updates`
@@ -21,7 +24,7 @@
 # token as AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (environment `publish`). Needs aws, jq.
 set -euo pipefail
 
-STAGE=${1:?usage: r2-upload.sh precheck|files|manifest|archive|finish RELEASE_JSON SIG FILES_DIR}
+STAGE=${1:?usage: r2-upload.sh precheck|root|files|manifest|archive|finish RELEASE_JSON SIG FILES_DIR}
 J=${2:?}
 SIG=${3:?}
 FILES=${4:?}
@@ -34,10 +37,12 @@ export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALI
 WORK=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-.}}/r2.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-VERSION=$(jq -er .version "$J")
-CHANNEL=$(jq -er .channel "$J")
-SEQ=$(jq -er .seq "$J")
-ROOT=$(jq -er .root_version "$J")
+if [[ $STAGE != root ]]; then
+    VERSION=$(jq -er .version "$J")
+    CHANNEL=$(jq -er .channel "$J")
+    SEQ=$(jq -er .seq "$J")
+    ROOT=$(jq -er .root_version "$J")
+fi
 LONG="public, max-age=31536000, immutable"
 SHORT="no-cache"
 
@@ -105,6 +110,18 @@ archive() {
 }
 
 case $STAGE in
+    root)
+        [[ ${J##*/} =~ ^([1-9][0-9]*)\.json$ && $SIG == "$J.sig" ]] || die "$J and $SIG are not N.json and N.json.sig"
+        n=${BASH_REMATCH[1]}
+        if (( n > 1 )); then
+            for f in "$((n - 1)).json" "$((n - 1)).json.sig"; do
+                get "updates/v2/root/$f" "$WORK/before" || die "R2 has no root/$f: root $n must wait for it"
+                cmp -s "${J%/*}/$f" "$WORK/before" || die "R2's root/$f differs from $f: stop"
+            done
+        fi
+        put_once "updates/v2/root/$n.json.sig" "$SIG" "public, max-age=60"
+        put_once "updates/v2/root/$n.json" "$J" "public, max-age=60"
+        ;;
     files)
         # the R2 path of each file is the path of its first url (make-release-json.py writes
         # the R2 url first); names and urls passed check-files.py before this runs

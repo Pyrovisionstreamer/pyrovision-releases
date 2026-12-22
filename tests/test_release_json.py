@@ -1,9 +1,12 @@
-"""Unit tests of tools/releasejson.py, make-release-json.py, check-files.py and summary.py.
+"""Unit tests of tools/releasejson.py, make-release-json.py, check-files.py, check-root.py and
+summary.py.
 
 Run: python3 -m unittest discover -s tests   (standard library only)
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -27,6 +30,7 @@ def load_tool(name):
 mk = load_tool("make-release-json.py")
 cf = load_tool("check-files.py")
 sm = load_tool("summary.py")
+cr = load_tool("check-root.py")
 
 
 def fixture(name):
@@ -44,29 +48,29 @@ def reverse_keys(obj):
 
 
 class FixtureBytes(unittest.TestCase):
-    """The app's fixtures (product repo host/app/core/tests/fixtures/release_json at 898c510e)
+    """The app's fixtures (product repo host/app/core/tests/fixtures/release_json at 3e21edd4)
     are in the design's canonical form: the writer rebuilds them byte for byte."""
 
     def test_writer_rebuilds_fixtures_from_shuffled_values(self):
-        for name in ("public.json", "drop.json"):
+        for name in ("public.json", "drop.json", "drop-linux-tv.json"):
             data = fixture(name)
             values = reverse_keys(json.loads(data))
             self.assertEqual(rj.dumps(values), data, name)
 
     def test_builder_rebuilds_fixtures_from_their_field_values(self):
-        cases = {"public.json": ("v0.2.5", "pyrovision"),
-                 "drop.json": ("drop-0.2.5-e01", "pyrovision-testers")}
-        for name, (tag, repo) in cases.items():
+        cases = {"public.json": "v0.2.5", "drop.json": "drop-0.2.5-e01",
+                 "drop-linux-tv.json": "drop-0.2.5-e01"}
+        for name, tag in cases.items():
             data = fixture(name)
             m = json.loads(data)
             prev = dict(m, seq=m["seq"] - 1, version="0.2.4", versionCode=20499)
             files = [(f["name"], f["size"], f["sha256"]) for f in reversed(m["files"])]
-            out = mk.build(tag, "Pyrovisionstreamer", repo, m["date"], m["source"]["gitea_commit"],
+            out = mk.build(tag, "Pyrovisionstreamer", "pyrovision-releases", m["date"], m["source"]["gitea_commit"],
                            m["source"]["export_tree"], m["notes"], files, {m["channel"]: prev}, 1)
             self.assertEqual(out, data, name)
 
     def test_loads_accepts_fixtures(self):
-        for name in ("public.json", "drop.json"):
+        for name in ("public.json", "drop.json", "drop-linux-tv.json"):
             rj.loads(fixture(name))
 
 
@@ -115,11 +119,13 @@ class Rules(unittest.TestCase):
 
 
 class Derivation(unittest.TestCase):
-    args = ("Org", "pyrovision-releases", "2026-12-11T00:00:00Z", "a" * 40, "b" * 40, "notes")
+    args = ("Org", "pyrovision-releases", "2026-12-11T00:00:00Z", "a" * 40, "b" * 40, "notes\n\nPlatforms: windows")
 
     def files(self, v):
         return [(f"pyrovision-source-{v}.tar.gz", 10, "c" * 64),
-                (f"Pyrovision-Host-{v}-x64.msi", 20, "d" * 64)]
+                (f"Pyrovision-Host-{v}-x64.msi", 20, "d" * 64),
+                (f"Pyrovision-Host-{v}-x64-setup.exe", 21, "f" * 64),
+                (f"pyrovision-engine-source-{v}.tar.zst", 30, "1" * 64)]
 
     def test_first_release_starts_at_seq_1(self):
         m = rj.loads(mk.build("v0.3.0", *self.args, self.files("0.3.0"), {}, None))
@@ -145,6 +151,8 @@ class Derivation(unittest.TestCase):
             mk.build("drop-0.3.0-e05", *self.args, self.files("0.3.0-e05"), {"public": pub}, None)
         with self.assertRaises(rj.Bad):  # unknown file
             mk.build("v0.4.0", *self.args, self.files("0.4.0") + [("evil.sh", 1, "e" * 64)], {}, None)
+        with self.assertRaises(rj.Bad):  # the Arch package's file name carries no epoch
+            mk.describe("pyrovision-2:0.4.0-1-x86_64.pkg.tar.zst", rj.parse_tag("v0.4.0"), "o", "r", mk.PKG_BASE)
         with self.assertRaises(rj.Bad):  # no source bundle
             mk.build("v0.4.0", *self.args, self.files("0.4.0")[1:], {}, None)
         with self.assertRaises(rj.Bad):  # deb on a drop
@@ -169,7 +177,9 @@ class CheckFiles(unittest.TestCase):
         self.d = self.tmp.name
         os.mkdir(os.path.join(self.d, "files"))
         files = []
-        for name, body in (("pyrovision-source-0.3.0.tar.gz", b"src"), ("Pyrovision-Host-0.3.0-x64.msi", b"msi")):
+        for name, body in (("pyrovision-source-0.3.0.tar.gz", b"src"), ("Pyrovision-Host-0.3.0-x64.msi", b"msi"),
+                           ("Pyrovision-Host-0.3.0-x64-setup.exe", b"setup"),
+                           ("pyrovision-engine-source-0.3.0.tar.zst", b"engine")):
             with open(os.path.join(self.d, "files", name), "wb") as f:
                 f.write(body)
             files.append((name, len(body), rj.sha256_bytes(body)))
@@ -304,11 +314,11 @@ class FixRound1(unittest.TestCase):
         return json.loads(fixture("drop.json"))
 
     def test_app_pins_accept_the_app_fixtures(self):
-        for name in ("public.json", "drop.json"):
+        for name in ("public.json", "drop.json", "drop-linux-tv.json"):
             rj.check_pins(rj.loads(fixture(name)), rj.APP_PINS)
 
     def test_off_pin_urls_refused(self):
-        # host/app/core/src/release_manifest.rs v32 and v53 (main 898c510e), the same vectors
+        # host/app/core/src/release_manifest.rs v32 and v53 (3e21edd4), the same vectors
         name = "Pyrovision-Host-0.2.5-e01-x64.msi"
         bad = [
             f"https://evil.example/releases/0.2.5-e01/{name}",
@@ -324,7 +334,8 @@ class FixRound1(unittest.TestCase):
             f"https://PKG.pyrovision.app/releases/0.2.5-e01/{name}",
             f"https://pkg.pyrovision.app/releases/0.2.5-e01/{name}#x",
             f"https://pkg.pyrovision.app/releases/0.2.5%2De01/{name}",
-            # a drop lists only R2; the private testers repo never
+            # a drop lists only R2; the source and testers repos never
+            f"https://github.com/Pyrovisionstreamer/pyrovision-releases/releases/download/drop-0.2.5-e01/{name}",
             f"https://github.com/Pyrovisionstreamer/pyrovision/releases/download/v0.2.5/{name}",
             f"https://github.com/Pyrovisionstreamer/pyrovision-testers/releases/download/drop-0.2.5-e01/{name}",
         ]
@@ -341,10 +352,11 @@ class FixRound1(unittest.TestCase):
         m = rj.loads(fixture("public.json"))
         rj.check_pins(m, rj.APP_PINS)
         u = m["files"][0]["urls"][1]
-        self.assertIn("/Pyrovisionstreamer/pyrovision/releases/download/", u)
-        m["files"][0]["urls"][1] = u.replace("/pyrovision/releases/", "/pyrovision-releases/releases/")
-        with self.assertRaises(rj.Bad):
-            rj.check_pins(m, rj.APP_PINS)
+        self.assertIn("/Pyrovisionstreamer/pyrovision-releases/releases/download/", u)
+        for other in ("pyrovision", "pyrovision-testers"):
+            m["files"][0]["urls"][1] = u.replace("/pyrovision-releases/releases/", f"/{other}/releases/")
+            with self.assertRaises(rj.Bad, msg=other):
+                rj.check_pins(m, rj.APP_PINS)
 
     def test_page_and_github_repo_pins(self):
         for field, value in (("page_url", "https://github.com/someone/pyrovision/releases/tag/x"),
@@ -354,10 +366,11 @@ class FixRound1(unittest.TestCase):
             m[field] = value
             with self.assertRaises(rj.Bad, msg=value):
                 rj.check_pins(m, rj.APP_PINS)
-        m = self.drop()
-        m["targets"]["github_repo"] = "pyrovision-releases"  # OPEN.md item 4: the app refuses it today
-        with self.assertRaises(rj.Bad):
-            rj.check_pins(rj.validate(m), rj.APP_PINS)
+        for other in ("pyrovision", "pyrovision-testers"):
+            m = self.drop()
+            m["targets"]["github_repo"] = other
+            with self.assertRaises(rj.Bad, msg=other):
+                rj.check_pins(rj.validate(m), rj.APP_PINS)
 
     def test_staging_pins_have_the_same_shape(self):
         p = rj.pins_for("pyrovision-release-staging", "STAGING/rh-releases", "https://pkg.example.test")
@@ -381,6 +394,135 @@ class FixRound1(unittest.TestCase):
         m["files"].insert(1, msi)
         with self.assertRaises(rj.Bad):
             rj.validate(m)
+
+    def test_the_files_are_what_the_signed_notes_say(self):
+        """A release without Windows is one whose notes say so; a file missing or left over is not."""
+        linux_tv = json.loads(fixture("drop-linux-tv.json"))
+        self.assertEqual(rj.check_platforms(linux_tv), ["linux", "android"])
+        self.assertEqual(rj.check_platforms(self.drop()), ["windows", "linux", "android"])
+
+        def refused(m, why):
+            with self.assertRaisesRegex(rj.Bad, why):
+                rj.check_platforms(m)
+        # a Windows build that failed: the notes still name windows
+        refused(dict(self.drop(), files=linux_tv["files"]), "exactly one msi, not 0")
+        for kind in ("msi", "setup-exe", "arch-pkg", "engine-source", "apk", "aab", "tv-source"):
+            m = self.drop()
+            m["files"] = [f for f in m["files"] if f["kind"] != kind]
+            refused(m, f"exactly one {kind}, not 0")
+        # files of a platform the notes do not name
+        refused(dict(self.drop(), notes=linux_tv["notes"]), r"x64\.msi \(msi\) belongs to no platform")
+        refused(dict(linux_tv, notes="x\n\nPlatforms: android"), "belongs to no platform")
+        for last in ("", "Platforms:", "Platforms: linux,android", "Platforms: android, linux",
+                     "Platforms: linux, linux", "Platforms: linux, mac", "platforms: linux",
+                     "Platforms: linux, android\nmore", "Platforms: linux, android\u2028",
+                     "Platforms: windows, linux, android\n\nPlatforms: linux, android",
+                     "**Platforms:** windows\nPlatforms: linux, android", "- __Platforms__: windows\nPlatforms: linux, android",
+                     "Platforms\uff1a windows\nPlatforms: linux, android", "x\u2028Platforms: windows\nPlatforms: linux, android"):
+            refused(dict(linux_tv, notes="x\n\n" + last), "last line of the notes")
+        pub = json.loads(fixture("public.json"))
+        self.assertNotIn("aab", [f["kind"] for f in pub["files"]])
+        rj.check_platforms(pub)
+        # a kind under another platform's name, and an optional file twice
+        for kind, platform in (("msi", "android"), ("apk", "any"), ("arch-pkg", "debian-13-amd64"),
+                               ("engine-source", "linux-x86_64-arch"), ("source-bundle", "windows-x64")):
+            m = self.drop()
+            next(f for f in m["files"] if f["kind"] == kind)["platform"] = platform
+            refused(m, f"a {kind} is not for platform {platform}")
+
+        def rpm(fedora, name):
+            return dict(pub["files"][0], kind="rpm", platform=f"fedora-{fedora}-x86_64", name=name)
+        rpms = [f for f in pub["files"] if f["kind"] != "rpm"]
+        rj.check_platforms(dict(pub, files=rpms + [rpm(43, "a"), rpm(44, "b")]))
+        refused(dict(pub, files=rpms + [rpm(43, "a"), rpm(43, "b")]), "more than one rpm for fedora-43")
+        for kind, platform in (("msi-store", "windows-x64"), ("deb", "debian-13-amd64"), ("host-licence", "any")):
+            rest = [f for f in pub["files"] if f["kind"] != kind]
+            two = [dict(pub["files"][0], kind=kind, platform=platform, name=n) for n in "ab"]
+            rj.check_platforms(dict(pub, files=rest + two[:1]))
+            refused(dict(pub, files=rest + two), f"more than one {kind}")
+
+    def test_numbers_and_nesting_the_host_refuses(self):
+        data = fixture("drop.json")
+        nested = lambda n: b"[" * n + b"]" * n  # noqa: E731
+        for value in (b"1e999", b"-1e999", b"9" * 400, b"9" * 5000, nested(126), nested(5000), nested(100000)):
+            with self.assertRaises(rj.Bad, msg=value[:10]):
+                rj.loads(data.replace(b"{", b'{"more": ' + value + b",", 1))
+        for value in (b"1e30", b"18446744073709551615", nested(125)):
+            rj.loads(data.replace(b"{", b'{"more": ' + value + b",", 1))
+
+    def test_summary_of_notes_that_name_no_platforms(self):
+        m = dict(self.drop(), notes="Old notes")
+        self.assertIn("| platforms | **the notes do not say** |", sm.approval(b"x", m, []))
+        self.assertNotIn("has no files for", sm.page_notes(m, "o/r", "p", "n"))
+
+    def test_platforms_command(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+            f.write("object " + "1" * 40 + "\ntype commit\ntag drop-0.3.0-e01\ntagger P <p@x> 1 +0000\n\n"
+                    "Text\n\nPlatforms: linux, android\n-----BEGIN SSH SIGNATURE-----\nAAAA\n"
+                    "-----END SSH SIGNATURE-----\n")
+            f.flush()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(mk.main(["platforms", "drop-0.3.0-e01", "--tag-object", f.name]), 0)
+            self.assertEqual(out.getvalue(), "platforms=linux android\nwindows=0\nlinux=1\nandroid=1\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mk.main(["platforms", "drop-0.3.0-e02", "--tag-object", f.name]), 1)
+
+    def test_page_says_what_is_missing(self):
+        m = rj.loads(fixture("drop-linux-tv.json"))
+        self.assertIn("This release has no files for Windows.", sm.page_notes(m, "o/r", "p", "n"))
+        self.assertIn("nothing for Windows", sm.approval(b"x", m, []))
+        self.assertNotIn("no files for", sm.page_notes(self.drop(), "o/r", "p", "n"))
+
+    def test_the_production_root(self):
+        """root/ on main: the root the Host has built in, with its real signatures."""
+        ns = rj.PRODUCTION_NAMESPACE
+        real = os.path.join(os.path.dirname(HERE), "root")
+        self.assertTrue(cr.check(real, ns))
+        self.assertFalse(cr.check(real, "pyrovision-release-staging"))  # a rehearsal places no real root
+        self.assertFalse(cr.check(os.path.join(os.path.dirname(HERE), "none"), "pyrovision-release-staging"))
+        with self.assertRaises(rj.Bad):
+            cr.check(os.path.join(os.path.dirname(HERE), "none"), ns)
+        with open(os.path.join(real, "1.json"), "rb") as f:
+            keys = json.load(f)["release_keys"]
+        with tempfile.TemporaryDirectory() as d:
+            signers = os.path.join(d, "allowed_signers")
+            for listed in (keys, keys[:1]):
+                with open(signers, "w") as f:
+                    f.writelines(f'release@pyrovision.app namespaces="git,{ns}" {k["key"]} {k["id"]}\n' for k in listed)
+                if listed is keys:
+                    self.assertEqual(cr.check(real, ns, None, signers), 1)
+                else:
+                    with self.assertRaisesRegex(rj.Bad, "is missing"):
+                        cr.check(real, ns, None, signers)
+        with open(os.path.join(real, "1.json.sig")) as f:
+            r3, y1, y2 = (b + cr.END + "\n" for b in f.read().split(cr.END + "\n")[:3])
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, data):
+                with open(os.path.join(d, name), "wb") as f:
+                    f.write(data)
+            with open(os.path.join(real, "1.json"), "rb") as f:
+                data = f.read()
+            put("1.json", data)
+            for sig, why in ((r3 + y1, None), (y1 + y2, "not signed by the cold key"), (r3 + r3, "a hardware key of root 1"),
+                             (r3, "2 to 8 whole"), (r3 + "x\n" + y1, "outside the signature blocks"),
+                             (r3 + y1[:-10], "2 to 8 whole")):
+                put("1.json.sig", sig.encode())
+                if why is None:
+                    self.assertTrue(cr.check(d, ns, real + "-none"))
+                    with self.assertRaisesRegex(rj.Bad, "never changes"):
+                        cr.check(d, ns, real)
+                else:
+                    with self.assertRaisesRegex(rj.Bad, why):
+                        cr.check(d, ns)
+            put("1.json.sig", (r3 + y1).encode())
+            put("1.json", data + b"\n")
+            with self.assertRaisesRegex(rj.Bad, "built in"):
+                cr.check(d, ns)
+            put("1.json", data)
+            put("2.json", data)
+            with self.assertRaisesRegex(rj.Bad, "lacks 2.json.sig"):
+                cr.check(d, ns)
 
     def test_next(self):
         pub = self.drop()
@@ -408,7 +550,7 @@ class FixRound1(unittest.TestCase):
             m["seq"] = seq
             rj.check_next(m, None, now)
         m["files"] = [f for f in m["files"] if f["kind"] != "msi"]
-        with self.assertRaises(rj.Bad, msg="no msi"):
+        with self.assertRaises(rj.Bad, msg="the notes name windows, and no msi"):
             rj.check_next(m, None, now)
 
     def test_stub_mark(self):
@@ -431,6 +573,6 @@ class FixRound1(unittest.TestCase):
 
     def test_page_notes_are_fenced(self):
         m = rj.loads(fixture("public.json"))
-        m["notes"] = "[click](https://evil.example)"
+        m["notes"] = "[click](https://evil.example)\n\nPlatforms: windows, linux, android"
         out = sm.page_notes(m, "Org/pyrovision", "release@pyrovision.app", "pyrovision-release")
         self.assertTrue(out.startswith("```text\n[click]"))

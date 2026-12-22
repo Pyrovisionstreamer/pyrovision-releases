@@ -3,9 +3,10 @@
 #
 # The owner's first command (plan section 4.5): sign the release tag on the snapshot commit with
 # the hardware key, check it, and push the snapshot and the tag to the source repo.
-#   VERSION     0.3.0 (public, tag v0.3.0) or 0.3.0-e12 (tester drop, tag drop-0.3.0-e12)
+#   VERSION     0.3.0 (public, tag v0.3.0) or 0.3.0-e01 (tester drop, tag drop-0.3.0-e01; 01 to 98)
 #   NOTES_FILE  the release notes: they become the tag's message, kept as written (lines that
-#               start with # stay)
+#               start with # stay). The last line names the platforms, in this order:
+#               "Platforms: windows, linux, android"; leave out what the release doesn't have
 # The tag carries the fixed release identity PV_TAG_NAME <PV_TAG_EMAIL> and UTC, never this
 # machine's name, e-mail or time zone, and never the snapshot repo's user.* (review 4, L2): it
 # is shown before the key is touched. Nothing is pushed unless the tag verifies against

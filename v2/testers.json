@@ -1,0 +1,99 @@
+{
+  "schema": 2,
+  "type": "pyrovision-release",
+  "channel": "testers",
+  "kind": "drop",
+  "version": "0.2.5-e01",
+  "versionCode": 20501,
+  "seq": 1,
+  "root_version": 1,
+  "date": "2026-12-23T00:53:54Z",
+  "source": {
+    "gitea_commit": "80182a6698a7a45218c8bb11cebff315593009d7",
+    "export_tree": "df9bd4097c164eca630cdae38e7f3785f59bd4d1",
+    "export_sha256": "8e3c920c1c76ded6b82d5014c88472e99ec0f66285325222945712d8b5c934cd"
+  },
+  "notes": "Pyrovision 0.2.5-e01: a test release for Linux PCs and the TV app.\n\nIt follows 0.2.4 (package 0.2.4-6, TV app version 16). There are no Windows files this time: a Windows PC stays on the version it has.\n\nWhat's new\n\n- The link between the TV app and the PC is now encrypted. A TV that is already paired switches over by itself once both sides are updated. The Pyrovision window on the PC then shows it as \"Encrypted\".\n- When you pair a TV, check that the TV and the PC show the same code before you approve it.\n- GNOME and KDE desktops: Pyrovision can show one of the PC's own monitors on the TV. The Health page checks the lock, sleep and sign-in settings that get in the way. GNOME asks you once to allow screen sharing. This part is new, so please tell us how it goes.\n- If the picture stops for about 3 seconds, the TV says that it is waiting for the PC.\n- If a GNOME PC is locked when you start a stream, the TV asks you to unlock it at the PC.\n- On Linux, the Health page can now also fix the firewall on PCs that use firewalld.\n- Fixed: stopping or restarting Pyrovision could hang for about 10 seconds.\n- Also in this version: two memory fixes in the RTSP message parser.\n- Fixed: with two devices waiting, a double click on Approve could also approve the second one. If Approve does nothing, wait a second and click once.\n- Fixed: the Resolution and Bitrate lists in the TV's stream menu could be empty on a Fire TV. \"What to show\" is now one row: press OK to open its list.\n- If the PC can't show the program you picked, the TV now says so and offers the PC's monitor instead.\n- The Pyrovision app for the PC is now free software under the GPL-3.0, like the TV app.\n\nUpdate the Linux PC first\n\n1. Download pyrovision-0.2.5e01-1-x86_64.pkg.tar.zst from this page.\n2. Open a terminal in that folder and run:\n   sudo pacman -U ./pyrovision-0.2.5e01-1-x86_64.pkg.tar.zst\n3. Restart the PC. Closing the window is not enough: the old version keeps running in the background.\n\nPlease don't use the package picker inside Pyrovision for this file.\n\nThen update the TV\n\nInstall pyrovision-tv-0.2.5-e01.apk the way you installed the last one. Don't remove the old app first. Did the app come from Google Play? Then this file can't update it: tell us, and we'll help you.\n\nPairing\n\nYour pairing and settings should stay, so you don't need to pair again. If the TV does ask you to pair, pair it and approve it on the PC.\n\nMoving a TV from an updated PC to a PC that still runs 0.1.1.e21? On the TV, forget the old PC first, then pair. Only do this when you are switching PCs yourself.\n\nWatching a Windows PC? Its monitors work. Showing a single program from it may not work yet; we're fixing that.\n\nPyrovision shows your PC's whole screen on the TV: the desktop, your apps and your games.\n\nPlatforms: linux, android",
+  "page_url": "https://github.com/Pyrovisionstreamer/pyrovision-releases/releases/tag/drop-0.2.5-e01",
+  "targets": {
+    "github_repo": "pyrovision-releases",
+    "play_track": "internal",
+    "store": false,
+    "linux_repo": "testing",
+    "export": false,
+    "site": false
+  },
+  "revoked": [],
+  "files": [
+    {
+      "name": "pyrovision-0.2.5e01-1-x86_64.pkg.tar.zst",
+      "size": 12651273,
+      "sha256": "67cd232852d69324a8ddd6c4fb514862023bf3609642f94a2096ea7f9609f1df",
+      "kind": "arch-pkg",
+      "platform": "linux-x86_64-arch",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5-e01/pyrovision-0.2.5e01-1-x86_64.pkg.tar.zst"
+      ]
+    },
+    {
+      "name": "pyrovision-tv-0.2.5-e01.apk",
+      "size": 13013421,
+      "sha256": "43c10e0741cc42b8fbb763dda14a1600c930f5254f8ddaaf5c8f46398f04b448",
+      "kind": "apk",
+      "platform": "android",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5-e01/pyrovision-tv-0.2.5-e01.apk"
+      ]
+    },
+    {
+      "name": "pyrovision-tv-0.2.5-e01.aab",
+      "size": 9447768,
+      "sha256": "866467966f7d98b926a8cd028ba1409375f437292799e96284fe9e959f2b6c88",
+      "kind": "aab",
+      "platform": "android",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5-e01/pyrovision-tv-0.2.5-e01.aab"
+      ]
+    },
+    {
+      "name": "pyrovision-source-0.2.5-e01.tar.gz",
+      "size": 26091815,
+      "sha256": "8e3c920c1c76ded6b82d5014c88472e99ec0f66285325222945712d8b5c934cd",
+      "kind": "source-bundle",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/source/pyrovision-source-0.2.5-e01.tar.gz"
+      ]
+    },
+    {
+      "name": "pyrovision-engine-source-0.2.5-e01.tar.zst",
+      "size": 65769789,
+      "sha256": "8a518aa5567d283f3f69f31628ac09fa62e330a801f983ba1d9f5fd3ec519859",
+      "kind": "engine-source",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/source/pyrovision-engine-source-0.2.5-e01.tar.zst"
+      ]
+    },
+    {
+      "name": "pyrovision-tv-source-0.2.5-e01.tar.zst",
+      "size": 6109846,
+      "sha256": "51c4d8f5344db67e880a54c806868ae350546a3c4a06e28d3b2d72629ed2ffe4",
+      "kind": "tv-source",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/source/pyrovision-tv-source-0.2.5-e01.tar.zst"
+      ]
+    },
+    {
+      "name": "Pyrovision-Host-LICENSE.txt",
+      "size": 35147,
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "kind": "host-licence",
+      "platform": "any",
+      "urls": [
+        "https://pkg.pyrovision.app/releases/0.2.5-e01/Pyrovision-Host-LICENSE.txt"
+      ]
+    }
+  ]
+}
